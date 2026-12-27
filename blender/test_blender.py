@@ -54,7 +54,7 @@ for o in source['objects']:
     points, faces = source['meshes'][o['mesh']]
     check(len(obj.data.vertices) == len(points) and len(obj.data.polygons) == len(faces), 'counts of ' + o['name'])
     for v, p in zip(obj.data.vertices, points):
-        world = obj.matrix_world @ v.co
+        world = obj.matrix_basis @ v.co          # no parents: basis = world, and never stale
         worst_point = max(worst_point, max(abs(world[k]*1000 - p[k] - o['position'][k]) for k in range(3)))
     check(all(tuple(poly.vertices) == tuple(f) for poly, f in zip(obj.data.polygons, faces)), 'faces of ' + o['name'])
     expected = uhud_blender.corner_normals(points, faces, o['smooth_angle'])
