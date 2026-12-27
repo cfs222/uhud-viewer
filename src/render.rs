@@ -56,6 +56,7 @@ pub struct Renderer {
     max_size: i32,
     targets: Option<Targets>,
     draws: Vec<Draw>,
+    marked: Vec<bool>,
     radius: f64,
     size: f64,
 }
@@ -79,11 +80,12 @@ impl Renderer {
             (gl.GenVertexArrays)(1, &mut empty);
             let mut max_size = 0;
             (gl.GetIntegerv)(0x0D33, &mut max_size);
-            Ok(Renderer { gl, main, down, blur, post, empty, max_size, targets: None, draws: Vec::new(), radius: 1.0, size: 1.0 })
+            Ok(Renderer { gl, main, down, blur, post, empty, max_size, targets: None, draws: Vec::new(), marked: Vec::new(), radius: 1.0, size: 1.0 })
         }
     }
 
     pub fn set_scene(&mut self, s: &Scene) {
+        self.marked.clear();
         let gl = &self.gl;
         let centre = mul(add(s.lo, s.hi), 0.5);
         let ext = sub(s.hi, s.lo);
@@ -118,6 +120,9 @@ impl Renderer {
             }
         }
     }
+
+    /// Objects to show in the highlight colour (same order as the scene); empty = none.
+    pub fn highlight(&mut self, marked: Vec<bool>) { self.marked = marked; }
 
     pub fn radius(&self) -> f64 { self.radius }
 
@@ -173,8 +178,9 @@ impl Renderer {
             f1(p, "near", cam.near);
             f1(p, "far", linear_far);
             i1(p, "side", cam.side as i32);
-            for d in &self.draws {
-                (gl.Uniform3f)(loc(gl, p, "color"), d.color[0], d.color[1], d.color[2]);
+            for (i, d) in self.draws.iter().enumerate() {
+                let c = if self.marked.get(i) == Some(&true) { [1.0, 0.55, 0.1] } else { d.color };
+                (gl.Uniform3f)(loc(gl, p, "color"), c[0], c[1], c[2]);
                 (gl.BindVertexArray)(d.vao);
                 (gl.DrawArrays)(TRIANGLES, 0, d.count);
             }

@@ -2,7 +2,7 @@
 bl_info = {
     "name": "UHUD scene import",
     "author": "UHUD",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (3, 6, 0),
     "location": "File > Import > UHUD scene",
     "description": "Opens a scene file as a new scene, seen from the file's camera",
@@ -200,6 +200,18 @@ def import_scene(context, path, look):
     collection = bpy.data.collections.new(stem)
     scene.collection.children.link(collection)
 
+    collections = {'': collection}
+
+    def group_collection(path):
+        """the nested collection of a group path, created once"""
+        if path not in collections:
+            parent, _, name = path.rpartition('/')
+            child = bpy.data.collections.new(name)
+            child['uhud_group'] = path        # Blender numbers names that are already taken (legs, legs.001)
+            group_collection(parent).children.link(child)
+            collections[path] = child
+        return collections[path]
+
     materials, meshes = {}, {}
     for o in data['objects']:
         color = o['color']
@@ -215,7 +227,9 @@ def import_scene(context, path, look):
         obj = bpy.data.objects.new(o['name'], meshes[key])
         obj.location = [p*MM for p in o['position']]
         obj['uhud_name'] = o['name']          # Blender may shorten or number the visible name
-        collection.objects.link(obj)
+        if o['group']:
+            obj['uhud_group'] = o['group']
+        group_collection(o['group'] or '').objects.link(obj)
 
     make_camera(scene, collection, data['camera'], data['lo'], data['hi'])
     if look != 'EXACT':

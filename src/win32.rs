@@ -5,7 +5,7 @@ use std::ffi::{c_char, c_void, CString};
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use uhud_viewer::{camera::Camera, gl::Gl, render::{letterbox, Renderer}, scene::Scene, EXT};
+use uhud_viewer::{camera::Camera, gl::Gl, render::{letterbox, Renderer}, scene::{Group, Scene}, EXT};
 
 type H = *mut c_void;
 type WndProc = unsafe extern "system" fn(H, u32, usize, isize) -> isize;
@@ -53,6 +53,9 @@ extern "system" {
     fn AppendMenuW(menu: H, flags: u32, id: usize, text: *const u16) -> i32;
     fn MessageBoxW(h: H, text: *const u16, title: *const u16, flags: u32) -> i32;
     fn SetProcessDPIAware() -> i32;
+    fn GetMenuItemCount(menu: H) -> i32;
+    fn DeleteMenu(menu: H, position: u32, flags: u32) -> i32;
+    fn DrawMenuBar(h: H) -> i32;
     fn SendMessageW(h: H, m: u32, w: usize, l: isize) -> isize;
 }
 #[link(name = "gdi32")]
@@ -85,6 +88,8 @@ const OPEN: usize = 1;
 const HOME: usize = 2;
 const EXIT: usize = 3;
 const ABOUT: usize = 4;
+const ALL: usize = 5;
+const PICK: usize = 1000; // first id of the entries in the groups menu
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
@@ -99,6 +104,9 @@ struct App {
     renderer: Renderer,
     scene: Option<Scene>,
     camera: Option<Camera>,
+    groups: H,
+    picks: Vec<(String, Vec<usize>)>,
+    title: String,
     drag: Option<(i32, i32, bool)>,
 }
 
@@ -168,20 +176,78 @@ pub fn offscreen() -> Result<Renderer, String> {
     }
 }
 
+/// menu text: '&' would otherwise underline the next letter
+fn label(text: &str) -> Vec<u16> { wide(&text.replace('&', "&&")) }
+
+/// Appends a group's sub-groups and objects to a menu; every entry remembers what it selects.
+unsafe fn fill(menu: H, group: &Group, scene: &Scene, picks: &mut Vec<(String, Vec<usize>)>) {
+    for sub in &group.sub {
+        let popup = CreatePopupMenu();
+        let members = sub.members();
+        let n = members.len();
+        AppendMenuW(popup, 0, PICK + picks.len(), label(&format!("المجموعة كلها ({n})")).as_ptr());
+        picks.push((format!("{} ({n})", sub.path), members));
+        AppendMenuW(popup, 0x800, 0, null());
+        fill(popup, sub, scene, picks);
+        AppendMenuW(menu, 0x10, popup as usize, label(&format!("{} ({n})", sub.name)).as_ptr());
+    }
+    for &i in &group.own {
+        let name = &scene.objects[i].name;
+        AppendMenuW(menu, 0, PICK + picks.len(), label(name).as_ptr());
+        picks.push((name.clone(), vec![i]));
+    }
+}
+
+unsafe fn group_menu(menu: H, scene: &Scene) -> Vec<(String, Vec<usize>)> {
+    while GetMenuItemCount(menu) > 0 {
+        if DeleteMenu(menu, 0, 0x400) == 0 { break; }
+    }
+    let mut picks = Vec::new();
+    let root = scene.groups();
+    if root.sub.is_empty() {
+        AppendMenuW(menu, 1, 0, wide("هذا الملف بلا مجموعات").as_ptr());
+    } else {
+        AppendMenuW(menu, 0, ALL, wide("إلغاء التمييز\tEsc").as_ptr());
+        AppendMenuW(menu, 0x800, 0, null());
+    }
+    fill(menu, &root, scene, &mut picks);
+    picks
+}
+
+unsafe fn select(window: H, pick: Option<usize>) {
+    let title = with(|a| {
+        let count = a.scene.as_ref()?.objects.len();
+        let mut marked = vec![false; count];
+        let mut title = a.title.clone();
+        if let Some((name, members)) = pick.and_then(|p| a.picks.get(p)) {
+            for &i in members { marked[i] = true; }
+            title = format!("{} · {name}", a.title);
+        }
+        a.renderer.highlight(marked);
+        Some(title)
+    });
+    if let Some(Some(title)) = title { SetWindowTextW(window, wide(&format!("{title} — {TITLE}")).as_ptr()); }
+    InvalidateRect(window, null(), 0);
+}
+
 unsafe fn open_file(window: H, path: &Path) {
     let loaded = crate::open(path);
     match loaded {
         Ok(scene) => {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let title = format!("{name} · {} جسم — {TITLE}", scene.objects.len());
+            let short = format!("{name} · {} جسم", scene.objects.len());
+            let title = format!("{short} — {TITLE}");
             let welcome = with(|a| {
                 a.renderer.set_scene(&scene);
+                a.picks = group_menu(a.groups, &scene);
+                a.title = short;
                 a.camera = Some(scene.camera);
                 a.scene = Some(scene);
                 a.welcome
             });
             if let Some(w) = welcome { ShowWindow(w, 0); }
             SetWindowTextW(window, wide(&title).as_ptr());
+            DrawMenuBar(window);
             InvalidateRect(window, null(), 0);
         }
         Err(why) => message(window, &format!("تعذر فتح الملف:\n{why}")),
@@ -212,6 +278,8 @@ unsafe fn command(window: H, id: usize) {
             InvalidateRect(window, null(), 0);
         }
         EXIT => { DestroyWindow(window); }
+        ALL => select(window, None),
+        PICK.. => select(window, Some(id - PICK)),
         ABOUT => {
             let text = format!("{TITLE} {}\n\nسحب بالزر الأيسر: دوران\nالزر الأيمن أو Shift: تحريك\nالعجلة: تقريب\n0 أو Home: زاوية الملف", env!("CARGO_PKG_VERSION"));
             MessageBoxW(window, wide(&text).as_ptr(), wide(TITLE).as_ptr(), 0x40 | 0x80000 | 0x100000);
@@ -299,6 +367,7 @@ unsafe extern "system" fn window_proc(window: H, msg: u32, wparam: usize, lparam
         0x0100 => {
             match wparam {
                 0x30 | 0x60 | 0x24 => command(window, HOME),
+                0x1B => select(window, None),
                 0x4F if GetKeyState(0x11) < 0 => command(window, OPEN),
                 _ => {}
             }
@@ -344,6 +413,9 @@ unsafe fn start(file: Option<PathBuf>) -> Result<(), String> {
     }
     AppendMenuW(menu, 0x10, files as usize, wide("ملف").as_ptr());
     AppendMenuW(menu, 0x10, view as usize, wide("عرض").as_ptr());
+    let groups = CreatePopupMenu();
+    AppendMenuW(groups, 1, 0, wide("افتح ملفًا أولًا").as_ptr());
+    AppendMenuW(menu, 0x10, groups as usize, wide("المجموعات").as_ptr());
     let window = create_window(window_proc, menu)?;
     let (dc, renderer) = context(window)?;
     let (w, h) = client(window);
@@ -351,7 +423,7 @@ unsafe fn start(file: Option<PathBuf>) -> Result<(), String> {
     // centred text shown until a scene is open
     let welcome = CreateWindowExW(0, wide("STATIC").as_ptr(), wide(&text).as_ptr(), 0x5000_0001, 0, h / 2 - 40, w, 80, window, null_mut(), GetModuleHandleW(null()), null_mut());
     SendMessageW(welcome, 0x30, GetStockObject(17) as usize, 0); // the system's UI font
-    APP.with(|a| *a.borrow_mut() = Some(App { dc, welcome, renderer, scene: None, camera: None, drag: None }));
+    APP.with(|a| *a.borrow_mut() = Some(App { dc, welcome, renderer, scene: None, camera: None, groups, picks: Vec::new(), title: String::new(), drag: None }));
     DragAcceptFiles(window, 1);
     ShowWindow(window, 1);
     if let Some(path) = file { open_file(window, &path); }

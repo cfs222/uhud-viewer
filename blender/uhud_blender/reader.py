@@ -22,6 +22,11 @@ def numbers(x, n):
     return [float(v) for v in x]
 
 
+def valid_path(p):
+    return (isinstance(p, str) and 0 < len(p.split('/')) <= 16
+            and all(s and not any(c.isspace() or not c.isprintable() and ord(c) < 160 for c in s) for s in p.split('/')))
+
+
 def mesh(data):
     need(len(data) >= 20 and data[:4] == b'CFSM', "not a mesh")
     version, nv, nf, nc = struct.unpack_from('<4I', data, 4)
@@ -120,7 +125,11 @@ def read(path):
                     values = [p[k] for p in meshes[key][0]]
                     lo[k] = min(lo[k], min(values) + position[k])
                     hi[k] = max(hi[k], max(values) + position[k])
-                objects.append(dict(name=name, mesh=key, position=position, color=tuple(color), smooth_angle=float(angle)))
+                group = None
+                if 'group' in o:
+                    group = o['group']
+                    need(valid_path(group), "bad group")
+                objects.append(dict(group=group, name=name, mesh=key, position=position, color=tuple(color), smooth_angle=float(angle)))
             need(scene['cameras'], "no camera")
             cameras = [camera(c) for c in scene['cameras']]
             l = scene['lights']

@@ -3,7 +3,7 @@ use crate::{camera::Camera, json, json::Value, math::*, zip};
 use std::collections::{HashMap, HashSet};
 
 pub struct Mesh { pub points: Vec<[f32; 3]>, pub sizes: Vec<u32>, pub indices: Vec<u32> }
-pub struct Object { pub name: String, pub mesh: usize, pub position: V3, pub color: [f32; 3], pub smooth_angle: f64 }
+pub struct Object { pub group: Option<String>, pub name: String, pub mesh: usize, pub position: V3, pub color: [f32; 3], pub smooth_angle: f64 }
 pub struct Light { pub ambient: f32, pub to_light: [V3; 2], pub strength: [f32; 2], pub background: [f32; 3] }
 pub struct Scene {
     pub objects: Vec<Object>,
@@ -54,7 +54,11 @@ pub fn load(bytes: &[u8]) -> R<Scene> {
                 hi[k] = hi[k].max(x);
             }
         }
-        objects.push(Object { name: name.into(), mesh, position, color: color.map(|x| x as f32), smooth_angle: smooth });
+        let group = match o.get("group") {
+            None => None,
+            Some(g) => Some(g.str().filter(|p| valid_path(p)).ok_or_else(|| format!("مجموعة غير صحيحة: {name}"))?.to_string()),
+        };
+        objects.push(Object { group, name: name.into(), mesh, position, color: color.map(|x| x as f32), smooth_angle: smooth });
     }
     let l = doc.get("lights").ok_or_else(bad)?;
     let dirs = l.get("directional").and_then(Value::arr).filter(|d| d.len() == 2).ok_or_else(bad)?;
@@ -73,6 +77,51 @@ pub fn load(bytes: &[u8]) -> R<Scene> {
     let mut all = Vec::new();
     for c in cameras { all.push(Camera::from_json(c, centre).ok_or("إعدادات الكاميرا تالفة")?); }
     Ok(Scene { objects, meshes, light, lo, hi, camera: all[0] })
+}
+
+/// "sofa/cushions": 1..16 names, no spaces or control characters (studio/groups.py)
+pub fn valid_path(p: &str) -> bool {
+    p.split('/').count() <= 16 && p.split('/').all(|s| !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control()))
+}
+
+/// One group with the objects directly in it and its sub-groups, in order of first appearance.
+#[derive(Default)]
+pub struct Group { pub name: String, pub path: String, pub own: Vec<usize>, pub sub: Vec<Group> }
+
+impl Group {
+    /// every object in this group and below
+    pub fn members(&self) -> Vec<usize> {
+        let mut out = self.own.clone();
+        for s in &self.sub { out.extend(s.members()); }
+        out
+    }
+}
+
+impl Scene {
+    /// the root has an empty name; its `own` are the objects outside any group
+    pub fn groups(&self) -> Group {
+        let mut root = Group::default();
+        for (i, o) in self.objects.iter().enumerate() {
+            let mut node = &mut root;
+            for part in o.group.iter().flat_map(|g| g.split('/')) {
+                let at = node.sub.iter().position(|s| s.name == part).unwrap_or_else(|| {
+                    let path = if node.path.is_empty() { part.to_string() } else { format!("{}/{part}", node.path) };
+                    node.sub.push(Group { name: part.into(), path, ..Group::default() });
+                    node.sub.len() - 1
+                });
+                node = &mut node.sub[at];
+            }
+            node.own.push(i);
+        }
+        root
+    }
+
+    /// which objects a name means: a group path, or else an object name
+    pub fn select(&self, what: &str) -> Vec<bool> {
+        let inside = |g: &str| g == what || g.strip_prefix(what).is_some_and(|r| r.starts_with('/'));
+        let group = self.objects.iter().any(|o| o.group.as_deref().is_some_and(inside));
+        self.objects.iter().map(|o| if group { o.group.as_deref().is_some_and(inside) } else { o.name == what }).collect()
+    }
 }
 
 fn mesh(b: &[u8]) -> R<Mesh> {

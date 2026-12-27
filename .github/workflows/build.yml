@@ -43,7 +43,18 @@ jobs:
           $w.Refresh()
           "window title: $($w.MainWindowTitle)"
           if ($w.HasExited -or $w.MainWindowTitle -notlike "room.uhud*") { exit 1 }
+          # choose the first entry of the groups menu (WM_COMMAND 1000): the title must name the group
+          Add-Type -Name U -Namespace W -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessageW(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);'
+          [W.U]::PostMessageW($w.MainWindowHandle, 0x111, [IntPtr]1000, [IntPtr]::Zero) | Out-Null
+          Start-Sleep -Seconds 2
+          $w.Refresh()
+          "window title: $($w.MainWindowTitle)"
+          if ($w.HasExited -or $w.MainWindowTitle -notlike "*shell (7)*") { exit 1 }
           Stop-Process $w
+          $p = Start-Process gltest\uhud-viewer.exe -ArgumentList "--screenshot samples\room.uhud marked.ppm 620 387 sofas" -Wait -PassThru
+          if ($p.ExitCode) { exit 1 }
+          python -c "import sys; a=open('shot.ppm','rb').read(); b=open('marked.ppm','rb').read(); n=sum(x!=y for x,y in zip(a,b)); print('highlight changed bytes:', n); sys.exit(not 5000 < n < len(a)//2)"
+          if ($LASTEXITCODE) { exit 1 }
 
       - name: Portable zip and installer
         run: |

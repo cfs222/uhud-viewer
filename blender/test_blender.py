@@ -70,6 +70,43 @@ check(bent <= corners*0.001, 'normals differ')
 check(any(t.name.endswith('.parts.cfs.json') for t in bpy.data.texts), 'recipe text')
 
 
+# 1b. groups -> nested collections
+def check_groups(scene, path, label):
+    objects = reader.read(path)['objects']
+    (top,) = scene.collection.children
+    found = {}
+
+    def walk(collection, group):
+        for obj in collection.objects:
+            if obj.type == 'MESH':
+                found[obj['uhud_name']] = group
+        for child in collection.children:
+            full = child['uhud_group']
+            check(full.rpartition('/')[0] == group, label + ': wrong parent of ' + full)
+            walk(child, full)
+
+    walk(top, '')
+    expected = {o['name']: o['group'] or '' for o in objects}
+    check(found == expected, label + ': objects are in the wrong collections')
+    print('groups %-8s %d objects in %d collections' % (label, len(found), len({g for g in expected.values() if g})))
+
+
+def regroup(paths):
+    def change(d):
+        for i, o in enumerate(d['objects']):
+            o.pop('group', None)
+            if paths[i % len(paths)]:
+                o['group'] = paths[i % len(paths)]
+    return change
+
+
+check_groups(scene, sample, 'room')
+check(any(c.name.startswith('sofas') for c in bpy.data.collections), 'no sofas collection')
+for label, paths in (('repeated', ['a/legs', 'b/legs', None, 'أثاث/أريكة', 'd/e/f/g']), ('none', [None])):
+    path = variant(label, regroup(paths))
+    check_groups(opened(path), path, label)
+
+
 # 2. camera: Blender's own projection against the file's formulas
 def projected(scene, p):
     s = world_to_camera_view(scene, scene.camera, Vector(p)*0.001)
