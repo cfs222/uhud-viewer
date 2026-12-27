@@ -1,0 +1,68 @@
+name: build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unit tests and build
+        run: |
+          cargo test --release
+          if ($LASTEXITCODE) { exit 1 }
+          cargo build --release
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Damaged files must be refused, never crash
+        run: python tests/damaged.py target\release\uhud-viewer.exe 600
+
+      - name: Render and window test (software OpenGL, test machine only)
+        run: |
+          gh release download --repo pal1000/mesa-dist-win --pattern "mesa3d-*-release-msvc.7z" --output mesa.7z
+          7z x mesa.7z -omesa | Out-Null
+          New-Item -ItemType Directory gltest | Out-Null
+          Copy-Item target\release\uhud-viewer.exe, mesa\x64\opengl32.dll, mesa\x64\libgallium_wgl.dll gltest
+          $env:GALLIUM_DRIVER = "llvmpipe"
+          $p = Start-Process gltest\uhud-viewer.exe -ArgumentList "--screenshot samples\room.uhud shot.ppm 620 387" -Wait -PassThru -RedirectStandardError err.txt
+          Get-Content err.txt
+          if ($p.ExitCode) { exit 1 }
+          python tests\compare.py shot.ppm
+          if ($LASTEXITCODE) { exit 1 }
+          $w = Start-Process gltest\uhud-viewer.exe -ArgumentList "samples\room.uhud" -PassThru
+          Start-Sleep -Seconds 8
+          $w.Refresh()
+          "window title: $($w.MainWindowTitle)"
+          if ($w.HasExited -or $w.MainWindowTitle -notlike "room.uhud*") { exit 1 }
+          Stop-Process $w
+
+      - name: Portable zip and installer
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $ext = (Get-Content format.json | ConvertFrom-Json).extension
+          New-Item -ItemType Directory dist, portable\samples | Out-Null
+          Copy-Item target\release\uhud-viewer.exe, installer\README.txt portable
+          Copy-Item "samples\room.$ext" portable\samples
+          Compress-Archive portable\* "dist\uhud-viewer-$version-portable-x64.zip"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DVersion=$version" "/DExt=$ext" installer\setup.iss
+          if ($LASTEXITCODE) { exit 1 }
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uhud-viewer-x64
+          path: dist/*
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        run: gh release create "v$env:VERSION-build.$env:GITHUB_RUN_NUMBER" (Get-Item dist\*).FullName --title "UHUD Viewer $env:VERSION (build $env:GITHUB_RUN_NUMBER)" --notes "Portable zip and installer, Windows x64. Unsigned."

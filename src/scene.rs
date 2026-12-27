@@ -1,0 +1,105 @@
+//! Reading and validating a scene file. The same refusals as `cfs.py scene check`.
+use crate::{camera::Camera, json, json::Value, math::*, zip};
+use std::collections::{HashMap, HashSet};
+
+pub struct Mesh { pub points: Vec<[f32; 3]>, pub sizes: Vec<u32>, pub indices: Vec<u32> }
+pub struct Object { pub name: String, pub mesh: usize, pub position: V3, pub color: [f32; 3], pub smooth_angle: f64 }
+pub struct Light { pub ambient: f32, pub to_light: [V3; 2], pub strength: [f32; 2], pub background: [f32; 3] }
+pub struct Scene {
+    pub objects: Vec<Object>,
+    pub meshes: Vec<Mesh>,
+    pub light: Light,
+    pub lo: V3,
+    pub hi: V3,
+    pub camera: Camera,
+}
+
+type R<T> = Result<T, String>;
+
+pub fn load(bytes: &[u8]) -> R<Scene> {
+    let files = zip::read(bytes).map_err(str::to_string)?;
+    let entry = |n: &str| files.get(n).ok_or_else(|| format!("ملف ناقص: {n}"));
+    let parse = |n: &str| -> R<Value> { json::parse(entry(n)?).ok_or_else(|| format!("محتوى تالف: {n}")) };
+    let bad = || "بيانات المشهد تالفة".to_string();
+
+    let man = parse("manifest.json")?;
+    if man.get("format").and_then(Value::str) != Some("cfs-scene") { return Err("هذا ليس ملف مشهد".into()); }
+    if man.get("version").and_then(Value::num) != Some(1.0) { return Err("إصدار الملف أحدث من هذا العارض".into()); }
+    if man.get("units").and_then(Value::str) != Some("mm") || man.get("up").and_then(Value::str) != Some("Z") { return Err(bad()); }
+
+    let doc = parse("scene.json")?;
+    let list = doc.get("objects").and_then(Value::arr).ok_or_else(bad)?;
+    if list.is_empty() || man.get("objects").and_then(Value::num) != Some(list.len() as f64) { return Err("عدد الأجسام لا يطابق".into()); }
+    let (mut objects, mut meshes, mut known, mut names) = (Vec::new(), Vec::new(), HashMap::new(), HashSet::new());
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for o in list {
+        let name = o.get("name").and_then(Value::str).filter(|s| !s.is_empty()).ok_or_else(bad)?;
+        if !names.insert(name) { return Err(format!("اسم جسم مكرر: {name}")); }
+        let position = o.get("position").and_then(Value::nums::<3>).ok_or_else(bad)?;
+        let color = o.get("color").and_then(Value::nums::<3>).filter(|c| c.iter().all(|x| (0.0..=1.0).contains(x))).ok_or_else(bad)?;
+        let smooth = o.get("smooth_angle").and_then(Value::num).filter(|a| (0.0..=180.0).contains(a)).ok_or_else(bad)?;
+        let file = o.get("mesh").and_then(Value::str).ok_or_else(bad)?;
+        let mesh = match known.get(file) {
+            Some(&i) => i,
+            None => {
+                meshes.push(mesh(entry(file)?).map_err(|e| format!("{name}: {e}"))?);
+                known.insert(file, meshes.len() - 1);
+                meshes.len() - 1
+            }
+        };
+        for p in &meshes[mesh].points {
+            for k in 0..3 {
+                let x = p[k] as f64 + position[k];
+                lo[k] = lo[k].min(x);
+                hi[k] = hi[k].max(x);
+            }
+        }
+        objects.push(Object { name: name.into(), mesh, position, color: color.map(|x| x as f32), smooth_angle: smooth });
+    }
+    let l = doc.get("lights").ok_or_else(bad)?;
+    let dirs = l.get("directional").and_then(Value::arr).filter(|d| d.len() == 2).ok_or_else(bad)?;
+    let mut light = Light {
+        ambient: l.get("ambient").and_then(Value::num).ok_or_else(bad)? as f32,
+        to_light: [[0.0; 3]; 2],
+        strength: [0.0; 2],
+        background: l.get("background").and_then(Value::nums::<3>).ok_or_else(bad)?.map(|x| x as f32),
+    };
+    for (i, d) in dirs.iter().enumerate() {
+        light.to_light[i] = unit(d.get("to_light").and_then(Value::nums::<3>).ok_or_else(bad)?);
+        light.strength[i] = d.get("strength").and_then(Value::num).ok_or_else(bad)? as f32;
+    }
+    let cameras = doc.get("cameras").and_then(Value::arr).filter(|c| !c.is_empty()).ok_or("لا توجد كاميرا")?;
+    let centre = mul(add(lo, hi), 0.5);
+    let mut all = Vec::new();
+    for c in cameras { all.push(Camera::from_json(c, centre).ok_or("إعدادات الكاميرا تالفة")?); }
+    Ok(Scene { objects, meshes, light, lo, hi, camera: all[0] })
+}
+
+fn mesh(b: &[u8]) -> R<Mesh> {
+    let word = |p: usize| u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+    if b.len() < 20 || b[..4] != *b"CFSM" || word(4) != 1 { return Err("شكل تالف".into()); }
+    let (nv, nf, nc) = (word(8) as u64, word(12) as u64, word(16) as u64);
+    if b.len() as u64 != 20 + 12 * nv + 4 * nf + 4 * nc || nv == 0 || nf == 0 { return Err("حجم شكل غير صحيح".into()); }
+    let (nv, nf, nc) = (nv as usize, nf as usize, nc as usize);
+    let points: Vec<[f32; 3]> = (0..nv).map(|i| std::array::from_fn(|k| f32::from_bits(word(20 + 12 * i + 4 * k)))).collect();
+    let sizes: Vec<u32> = (0..nf).map(|i| word(20 + 12 * nv + 4 * i)).collect();
+    let indices: Vec<u32> = (0..nc).map(|i| word(20 + 12 * nv + 4 * nf + 4 * i)).collect();
+    if points.iter().flatten().any(|x| !x.is_finite()) { return Err("نقطة غير صحيحة".into()); }
+    if sizes.iter().any(|&s| s < 3) || sizes.iter().map(|&s| s as u64).sum::<u64>() != nc as u64 { return Err("وجه غير صحيح".into()); }
+    if indices.iter().any(|&i| i as usize >= nv) { return Err("وجه يشير إلى نقطة غير موجودة".into()); }
+    // closed surface: the multiset of edges equals the multiset of reversed edges
+    let (mut edges, mut back, mut at) = (Vec::with_capacity(nc), Vec::with_capacity(nc), 0);
+    for &s in &sizes {
+        let face = &indices[at..at + s as usize];
+        for (k, &a) in face.iter().enumerate() {
+            let z = face[(k + 1) % face.len()];
+            edges.push((a, z));
+            back.push((z, a));
+        }
+        at += s as usize;
+    }
+    edges.sort_unstable();
+    back.sort_unstable();
+    if edges != back { return Err("سطح مفتوح".into()); }
+    Ok(Mesh { points, sizes, indices })
+}
