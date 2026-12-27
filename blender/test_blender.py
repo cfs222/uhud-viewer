@@ -1,0 +1,171 @@
+"""Run inside Blender:  blender -b --factory-startup --python-exit-code 1 -P test_blender.py -- ADDON.zip OUTDIR"""
+import gzip, io, json, math, os, sys, zipfile
+import bpy
+from bpy_extras.object_utils import world_to_camera_view
+from mathutils import Vector
+
+addon_zip, out = sys.argv[sys.argv.index('--') + 1:][:2]
+here = os.path.dirname(os.path.abspath(__file__)); root = os.path.dirname(here)
+os.makedirs(out, exist_ok=True)
+bpy.ops.preferences.addon_install(filepath=os.path.abspath(addon_zip))
+bpy.ops.preferences.addon_enable(module='uhud_blender')
+import uhud_blender
+from uhud_blender import reader
+
+sample = os.path.join(root, 'samples', 'room.uhud')
+source = reader.read(sample)
+failures = []
+
+
+def check(ok, what):
+    if not ok:
+        failures.append(what)
+        print('FAIL', what)
+
+
+def opened(path, **options):
+    before = set(bpy.data.scenes)
+    result = bpy.ops.import_scene.uhud(filepath=path, **options)
+    check(result == {'FINISHED'}, 'import failed: ' + path)
+    (scene,) = set(bpy.data.scenes) - before
+    scene.view_layers[0].update()
+    return scene
+
+
+def variant(name, change):
+    path = os.path.join(out, name + '.uhud')
+    with zipfile.ZipFile(sample) as a, zipfile.ZipFile(path, 'w') as b:
+        for item in a.namelist():
+            data = a.read(item)
+            if item == 'scene.json':
+                doc = json.loads(data); change(doc); data = json.dumps(doc).encode()
+            b.writestr(item, data)
+    return path
+
+
+# 1. geometry and normals
+scene = opened(sample)
+meshes = [o for o in scene.objects if o.type == 'MESH']
+check(len(meshes) == len(source['objects']), 'object count')
+worst_point = worst_angle = 0.0
+bent = corners = 0
+for o in source['objects']:
+    (obj,) = [m for m in meshes if m['uhud_name'] == o['name']]
+    points, faces = source['meshes'][o['mesh']]
+    check(len(obj.data.vertices) == len(points) and len(obj.data.polygons) == len(faces), 'counts of ' + o['name'])
+    for v, p in zip(obj.data.vertices, points):
+        world = obj.matrix_world @ v.co
+        worst_point = max(worst_point, max(abs(world[k]*1000 - p[k] - o['position'][k]) for k in range(3)))
+    check(all(tuple(poly.vertices) == tuple(f) for poly, f in zip(obj.data.polygons, faces)), 'faces of ' + o['name'])
+    expected = uhud_blender.corner_normals(points, faces, o['smooth_angle'])
+    obj.data.calc_normals_split()
+    for loop, e in zip(obj.data.loops, expected):
+        angle = math.degrees(loop.normal.angle(Vector(e), 0.0))
+        worst_angle = max(worst_angle, angle)
+        bent += angle > 1.0
+        corners += 1
+print('points: worst %.5f mm | normals: worst %.3f deg, %d of %d corners over 1 deg' % (worst_point, worst_angle, bent, corners))
+check(worst_point < 0.005, 'points moved')
+check(bent <= corners*0.001, 'normals differ')
+check(any(t.name.endswith('.parts.cfs.json') for t in bpy.data.texts), 'recipe text')
+
+
+# 2. camera: Blender's own projection against the file's formulas
+def projected(scene, p):
+    s = world_to_camera_view(scene, scene.camera, Vector(p)*0.001)
+    return s.x*scene.render.resolution_x, (1 - s.y)*scene.render.resolution_y
+
+
+def formula(c, p):
+    if c['type'] == 'side':
+        return c['origin'][0] + p[0]*c['ppm'], c['origin'][1] - p[2]*c['ppm']
+    q = [a - b for a, b in zip(p, c['position'])]
+    dot = lambda v: sum(a*b for a, b in zip(q, v))
+    d = dot(c['forward'])
+    return c['cx'] + c['f']*dot(c['right'])/d, c['cy'] - c['f']*dot(c['up'])/d
+
+
+lo, hi = source['lo'], source['hi']
+points = [[(lo if i >> k & 1 else hi)[k]*0.7 + (lo[k] + hi[k])*0.15 for k in range(3)] for i in range(8)]
+cameras = {
+    'file': None,
+    'rolled': dict(type='perspective', size=[1600, 900], position=[-900, -3000, 1900], rotation=[72, -8, 21], fov=64,
+                   principal=[610, 530]),
+    'portrait': dict(type='perspective', size=[800, 1400], position=[500, -2500, 1500], rotation=[95, -5, -10], f=900,
+                     principal=[350, 820]),
+    'side': dict(type='side', size=[1200, 700], px_per_mm=0.21, origin=[560, 610]),
+    'side_tall': dict(type='side', size=[600, 1000], px_per_mm=0.3, origin=[300, 800]),
+}
+for name, camera in cameras.items():
+    path = sample if camera is None else variant(name, lambda d: d.update(cameras=[camera]))
+    s = opened(path)
+    c = reader.read(path)['camera']
+    worst = 0.0
+    for p in points:
+        if c['type'] == 'perspective' and sum((a - b)*f for a, b, f in zip(p, c['position'], c['forward'])) < 100:
+            continue
+        a, b = projected(s, p), formula(c, p)
+        worst = max(worst, abs(a[0] - b[0]), abs(a[1] - b[1]))
+    print('camera %-9s worst %.4f px' % (name, worst))
+    check(worst < 0.1, 'camera ' + name)
+
+
+# 3. pictures (Cycles, because it renders without a graphics card; the materials are unlit)
+def render(scene, name, width, height):
+    scene.render.engine = 'CYCLES'
+    scene.cycles.device = 'CPU'
+    scene.cycles.samples = 16
+    scene.cycles.use_denoising = False
+    scene.cycles.filter_width = 1.0
+    scene.cycles.use_adaptive_sampling = False
+    scene.render.resolution_x, scene.render.resolution_y = width, height
+    scene.render.image_settings.file_format = 'PNG'
+    scene.render.image_settings.color_mode = 'RGB'
+    scene.render.filepath = os.path.join(out, name + '.png')
+    bpy.ops.render.render(write_still=True, scene=scene.name)
+    image = bpy.data.images.load(scene.render.filepath)
+    image.colorspace_settings.name = 'Non-Color'          # the stored numbers, unconverted
+    flat = list(image.pixels)
+    return [[round(flat[4*((height - 1 - y)*width + x) + k]*255) for x in range(width) for k in range(3)]
+            for y in range(height)]
+
+
+rows = render(opened(sample), 'room', 620, 387)
+raw = gzip.decompress(open(os.path.join(root, 'tests', 'reference.ppm.gz'), 'rb').read())
+reference = raw[raw.index(b'255\n') + 4:]
+mine = [v for row in rows for v in row]
+differences = [abs(a - b) for a, b in zip(mine, reference)]
+mean = sum(differences)/len(differences)
+large = sum(d > 20 for d in differences)/len(differences)
+print('picture against the viewer: mean %.2f of 255, %.2f%% over 20 (the viewer also draws contact shadows)' % (mean, 100*large))
+check(len(mine) == len(reference) and mean < 8 and large < 0.08, 'picture differs')
+
+# colour: a red object must come out with exactly the viewer's numbers
+def paint(d):
+    for o in d['objects']:
+        o['color'] = [0.8, 0.2, 0.1]
+red = render(opened(variant('red', paint)), 'red', 310, 194)
+values = [tuple(row[i:i+3]) for row in red for i in range(0, len(row), 3)]
+tinted = [v for v in values if v != (255, 255, 255) and v[0] > 60]
+ratios = sorted(v[1]/v[0] for v in tinted)
+print('colour: green/red median %.3f (file 0.250), blue/red %.3f (file 0.125)' % (
+    ratios[len(ratios)//2], sorted(v[2]/v[0] for v in tinted)[len(tinted)//2]))
+check(abs(ratios[len(ratios)//2] - 0.25) < 0.015, 'colour')
+
+# 4. other look, repeated import, damaged file
+editable = opened(sample, look='EDITABLE')
+check(sum(o.type == 'LIGHT' for o in editable.objects) == 2, 'suns in editable mode')
+broken = os.path.join(out, 'broken.uhud')
+with open(broken, 'wb') as f:
+    f.write(open(sample, 'rb').read()[:5000])
+count = (len(bpy.data.scenes), len(bpy.data.objects))
+try:
+    result = bpy.ops.import_scene.uhud(filepath=broken)
+except RuntimeError as e:
+    result = {'CANCELLED'}
+    print('refused as expected:', str(e).strip())
+check(result == {'CANCELLED'} and count == (len(bpy.data.scenes), len(bpy.data.objects)), 'damaged file left something')
+
+bpy.ops.preferences.addon_disable(module='uhud_blender')
+print('FAILURES:', failures)
+sys.exit(1 if failures else 0)

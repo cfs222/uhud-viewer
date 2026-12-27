@@ -1,0 +1,41 @@
+name: blender add-on
+on:
+  push:
+    branches: [main]
+    paths: ['blender/**', 'format.json', '.github/workflows/blender.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BLENDER: blender-3.6.23-windows-x64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reader test and package
+        run: |
+          python blender/test_reader.py 1500
+          if ($LASTEXITCODE) { exit 1 }
+          python blender/package.py
+      - name: Get Blender 3.6.23
+        run: |
+          curl.exe -sSfL -o blender.zip "https://download.blender.org/release/Blender3.6/$env:BLENDER.zip"
+          7z x blender.zip | Out-Null
+      - name: Test inside Blender
+        run: |
+          $zip = (Get-Item dist\uhud-blender-*.zip).FullName
+          $env:BLENDER_USER_SCRIPTS = "$PWD\userscripts"
+          & ".\$env:BLENDER\blender.exe" -b --factory-startup --python-exit-code 1 -P blender\test_blender.py -- $zip "$PWD\shots"
+          if ($LASTEXITCODE) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blender-test
+          path: |
+            shots/*.png
+            dist/*.zip
+      - name: Publish release
+        run: gh release create "blender-v0.1.0-build.$env:GITHUB_RUN_NUMBER" (Get-Item dist\*.zip).FullName --latest=false --title "Blender add-on 0.1.0 (build $env:GITHUB_RUN_NUMBER)" --notes "Install the zip in Blender 3.6 (Edit > Preferences > Add-ons > Install)."

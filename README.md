@@ -5,6 +5,9 @@
 ## التنزيل
 من صفحة **Releases**: `portable-x64.zip` (بلا تثبيت) أو `setup-x64.exe` (مثبّت). كل دفعة إلى `main` تبني وتختبر وتنشر إصدارًا.
 
+## إضافة Blender 3.6
+نزّل `uhud-blender-*.zip` من Releases (لا تفك ضغطه)، ثم Edit › Preferences › Add-ons › Install، وفعّلها، ثم File › Import › UHUD scene. كودها في `blender/`.
+
 ## البنية
 | الملف | وظيفته |
 |---|---|
