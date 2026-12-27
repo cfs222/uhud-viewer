@@ -38,5 +38,6 @@ jobs:
             shots/*.png
             dist/*.zip
       - name: Publish release
-        run: $v = [regex]::Match((Get-Item dist\*.zip).Name, "\d+\.\d+\.\d+").Value
+        run: |
+          $v = [regex]::Match((Get-Item dist\*.zip).Name, "\d+\.\d+\.\d+").Value
           gh release create "blender-v$v-build.$env:GITHUB_RUN_NUMBER" (Get-Item dist\*.zip).FullName --latest=false --title "Blender add-on $v (build $env:GITHUB_RUN_NUMBER)" --notes "Install the zip in Blender 3.6 (Edit > Preferences > Add-ons > Install)."
