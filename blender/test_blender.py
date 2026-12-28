@@ -216,9 +216,44 @@ flat = [abs(a - b) for r1, r2 in zip(before, moved) for a, b in zip(r1, r2)]
 print('colours after moving: mean %.3f of 255' % (sum(flat)/len(flat)))
 check(sum(flat)/len(flat) < 0.5, 'colours slid when the scene moved')
 
-editable = opened(os.path.join(root, 'samples', 'colors.uhud'), look='EDITABLE')
-check(any(n.type == 'ATTRIBUTE' for m in bpy.data.materials if m.use_nodes for n in m.node_tree.nodes), 'side attribute in materials')
+# 3c. the node trees must stay small, named and readable
+def tidy(label, **options):
+    before = set(bpy.data.materials)
+    scene = opened(os.path.join(root, 'samples', 'colors.uhud'), **options)
+    made = set(bpy.data.materials) - before
+    most = max(len(m.node_tree.nodes) for m in made)
+    print('nodes %-8s %d materials, at most %d nodes each' % (label, len(made), most))
+    check(most <= 14, label + ': too many nodes in a material')
+    for tree in [m.node_tree for m in made] + [g for g in bpy.data.node_groups]:
+        places = [tuple(node.location) for node in tree.nodes]
+        check(len(places) == len(set(places)), 'nodes on top of each other in ' + tree.name)
+        check(all(link.is_valid for link in tree.links), 'invalid link in ' + tree.name)
+    return scene, made
+
+
+tidy('exact')
+editable, made = tidy('editable', look='EDITABLE')
+plain = [m for m in made if len(m.node_tree.nodes) == 2]
+check(plain and all(any(n.type == 'BSDF_PRINCIPLED' for n in m.node_tree.nodes) for m in made), 'plain colour = Principled + output')
+print('groups:', ', '.join(sorted(g.name for g in bpy.data.node_groups)))
+check(all(g.users for g in bpy.data.node_groups), 'unused node group')
 render(editable, 'editable', 310, 194)
+
+# changing a swatch must change the picture (the colours are really editable)
+s = opened(os.path.join(root, 'samples', 'paint_a.uhud'))
+before = render(s, 'swatch_before', 240, 180)
+for obj in s.objects:
+    for slot in getattr(obj, 'material_slots', []):
+        for node in slot.material.node_tree.nodes:
+            for socket in node.inputs:
+                if socket.type == 'RGBA' and not socket.is_linked:
+                    socket.default_value = (0.0, 1.0, 0.0, 1.0)
+after = render(s, 'swatch_after', 240, 180)
+drawn = [tuple(row[i:i+3]) for row in after for i in range(0, len(row), 3)]
+drawn = [v for v in drawn if v != (255, 255, 255)]
+green = sum(v[1] > v[0] + 20 and v[1] > v[2] + 20 for v in drawn)/len(drawn)
+print('after setting every swatch to green: %.0f%% of the objects are green' % (100*green))
+check(green > 0.9 and before != after, 'swatches do not drive the colour')
 
 # 4. other look, repeated import, damaged file
 editable = opened(sample, look='EDITABLE')

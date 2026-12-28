@@ -2,7 +2,7 @@
 bl_info = {
     "name": "UHUD scene import",
     "author": "UHUD",
-    "version": (0, 3, 0),
+    "version": (0, 3, 1),
     "blender": (3, 6, 0),
     "location": "File > Import > UHUD scene",
     "description": "Opens a scene file as a new scene, seen from the file's camera",
@@ -13,6 +13,7 @@ import importlib
 import json
 import math
 import os
+import zlib
 
 import bpy
 from bpy.props import EnumProperty, StringProperty
@@ -80,129 +81,243 @@ def build_mesh(name, points, faces, smooth_angle):
     return mesh
 
 
+# ---------- materials
+# A material reads left to right in a few named nodes:
+#     [UHUD Linear / Radial] -> [UHUD Gradient] -> [UHUD Side ...] -> [UHUD Viewer Light]  or  [Principled BSDF]
+# The arithmetic lives once, inside shared node groups. Colours are ordinary swatches: click to change them.
+# Whatever comes to support textures only has to feed the same "Color" input.
+
 class Nodes:
-    """Small helper to write arithmetic as shader nodes."""
+    """Adds nodes to a tree. Every node gets its own place, in columns from left to right."""
     def __init__(self, tree):
         self.tree = tree
+        self.used = {}                       # column -> height already taken
 
-    def add(self, kind, **settings):
+    def add(self, kind, column, height=200, label='', **settings):
         node = self.tree.nodes.new(kind)
         for key, value in settings.items():
             setattr(node, key, value)
+        top = self.used.get(column, 0)
+        node.location = (column*220, -top)
+        self.used[column] = top + height
+        if label:
+            node.label = label
         return node
 
-    def math(self, operation, a, b=None):
-        node = self.add('ShaderNodeMath', operation=operation)
+    def feed(self, socket, value):
+        """a number or a tuple sets the socket; another socket is linked to it"""
+        if isinstance(value, (int, float, tuple, list)):
+            socket.default_value = value
+        else:
+            self.tree.links.new(value, socket)
+
+    def math(self, operation, column, a, b=None):
+        node = self.add('ShaderNodeMath', column, 180, operation=operation)
         for socket, value in zip(node.inputs, (a, b)):
-            if value is None:
-                continue
-            if isinstance(value, (int, float)):
-                socket.default_value = value
-            else:
-                self.tree.links.new(value, socket)
+            if value is not None:
+                self.feed(socket, value)
         return node.outputs[0]
 
-
-def to_linear(n, shown):
-    """the exact sRGB -> linear curve, because Blender converts back when it displays"""
-    low = n.math('MULTIPLY', shown, 1/12.92)
-    high = n.math('POWER', n.math('MULTIPLY', n.math('ADD', shown, 0.055), 1/1.055), 2.4)
-    is_low = n.math('LESS_THAN', shown, 0.04045)
-    return n.math('ADD', n.math('MULTIPLY', is_low, low), n.math('MULTIPLY', n.math('SUBTRACT', 1.0, is_low), high))
-
-
-def painted_colour(n, painted, position):
-    """Three sockets: the colour of this point of the surface (display numbers), by the file's rule.
-    Coordinates are the object's own, so the colours stay on the object when it is moved."""
-    links = n.tree.links
-    here = n.add('ShaderNodeTexCoord').outputs['Object']
-    side = n.add('ShaderNodeAttribute')
-    side.attribute_name = 'uhud_side'
-    side = side.outputs['Fac']
-
-    def vector(operation, a, b):
-        node = n.add('ShaderNodeVectorMath', operation=operation)
+    def vector(self, operation, column, a, b=None):
+        node = self.add('ShaderNodeVectorMath', column, 200, operation=operation)
         for socket, value in zip(node.inputs, (a, b)):
-            if isinstance(value, tuple):
-                socket.default_value = value
-            else:
-                links.new(value, socket)
+            if value is not None:
+                self.feed(socket, value)
+        if operation == 'SCALE':
+            return node
         return node.outputs['Value' if operation in ('DOT_PRODUCT', 'LENGTH') else 'Vector']
 
-    def one(fill):
-        kind, a, b, stops = fill
+    def scale(self, column, a, factor):
+        node = self.vector('SCALE', column, a)
+        self.feed(node.inputs['Scale'], factor)
+        return node.outputs['Vector']
+
+    def mix(self, column, a, b, weight):
+        """a + (b - a)*weight"""
+        return self.vector('ADD', column + 2, a, self.scale(column + 1, self.vector('SUBTRACT', column, b, a), weight))
+
+
+def group(name, inputs, outputs, build):
+    """The shared node group `name`, made once. inputs/outputs = [(socket type, socket name)]."""
+    tree = bpy.data.node_groups.get(name)
+    if tree and tree.get('uhud'):
+        return tree
+    tree = bpy.data.node_groups.new(name, 'ShaderNodeTree')
+    tree['uhud'] = True
+    for kind, socket in inputs:
+        tree.inputs.new(kind, socket)
+    for kind, socket in outputs:
+        tree.outputs.new(kind, socket)
+    n = Nodes(tree)
+    enter = n.add('NodeGroupInput', 0)
+    results = build(n, enter.outputs)
+    leave = n.add('NodeGroupOutput', max(n.used) + 1)
+    for socket, value in zip(leave.inputs, results):
+        tree.links.new(value, socket)
+    return tree
+
+
+def use(n, tree, column, height=200, label='', **inputs):
+    node = n.add('ShaderNodeGroup', column, height, label)
+    node.node_tree = tree
+    node.width = 190
+    for name, value in inputs.items():
+        n.feed(node.inputs[name], value)
+    return node
+
+
+def convert(n, column, color, one):
+    """apply a one-number formula to the three channels of a colour"""
+    split = n.add('ShaderNodeSeparateXYZ', column)
+    n.feed(split.inputs[0], color)
+    join = n.add('ShaderNodeCombineXYZ', column + 6)
+    for i in range(3):
+        n.tree.links.new(one(n, column + 1, split.outputs[i]), join.inputs[i])
+    return join.outputs[0]
+
+
+def linear_formula(n, column, shown):
+    low = n.math('MULTIPLY', column, shown, 1/12.92)
+    high = n.math('POWER', column + 2, n.math('MULTIPLY', column + 1, n.math('ADD', column, shown, 0.055), 1/1.055), 2.4)
+    is_low = n.math('LESS_THAN', column, shown, 0.04045)
+    return n.math('ADD', column + 4, n.math('MULTIPLY', column + 3, is_low, low),
+                  n.math('MULTIPLY', column + 3, n.math('SUBTRACT', column + 1, 1.0, is_low), high))
+
+
+def display_formula(n, column, value):
+    low = n.math('MULTIPLY', column, value, 12.92)
+    high = n.math('SUBTRACT', column + 2, n.math('MULTIPLY', column + 1, n.math('POWER', column, value, 1/2.4), 1.055), 0.055)
+    is_low = n.math('LESS_THAN', column, value, 0.0031308)
+    return n.math('ADD', column + 4, n.math('MULTIPLY', column + 3, is_low, low),
+                  n.math('MULTIPLY', column + 3, n.math('SUBTRACT', column + 1, 1.0, is_low), high))
+
+
+def to_linear_group():
+    return group('UHUD to linear', [('NodeSocketColor', 'Color')], [('NodeSocketColor', 'Color')],
+                 lambda n, i: [convert(n, 1, i['Color'], linear_formula)])
+
+
+def to_display_group():
+    return group('UHUD to display', [('NodeSocketColor', 'Color')], [('NodeSocketColor', 'Color')],
+                 lambda n, i: [convert(n, 1, i['Color'], display_formula)])
+
+
+def linear_group():
+    def build(n, i):
+        here = n.add('ShaderNodeTexCoord', 0).outputs['Object']
+        d = n.vector('SUBTRACT', 1, i['To'], i['From'])
+        along = n.vector('DOT_PRODUCT', 2, n.vector('SUBTRACT', 1, here, i['From']), d)
+        return [n.math('DIVIDE', 4, along, n.math('MAXIMUM', 3, n.vector('DOT_PRODUCT', 2, d, d), 1e-18))]
+    return group('UHUD Linear', [('NodeSocketVector', 'From'), ('NodeSocketVector', 'To')], [('NodeSocketFloat', 'Factor')], build)
+
+
+def radial_group():
+    def build(n, i):
+        here = n.add('ShaderNodeTexCoord', 0).outputs['Object']
+        away = n.vector('LENGTH', 2, n.vector('SUBTRACT', 1, here, i['Center']))
+        return [n.math('DIVIDE', 3, away, i['Radius'])]
+    return group('UHUD Radial', [('NodeSocketVector', 'Center'), ('NodeSocketFloat', 'Radius')], [('NodeSocketFloat', 'Factor')], build)
+
+
+def gradient_group(count):
+    """Colours and their positions; blended in display numbers, as the viewer and the tool do."""
+    inputs = [('NodeSocketFloat', 'Factor')]
+    for k in range(1, count + 1):
+        inputs += [('NodeSocketColor', 'Color %d' % k), ('NodeSocketFloat', 'Position %d' % k)]
+
+    def build(n, i):
+        def shown(k, column):
+            return use(n, to_display_group(), column, Color=i['Color %d' % k]).outputs['Color']
+        result = shown(1, 1)
+        for k in range(2, count + 1):
+            column = 1 + (k - 2)*5
+            gap = n.math('MAXIMUM', column + 1, n.math('SUBTRACT', column, i['Position %d' % k], i['Position %d' % (k - 1)]), 1e-6)
+            done = n.math('SUBTRACT', column, i['Factor'], i['Position %d' % (k - 1)])
+            weight = n.math('MINIMUM', column + 4, n.math('MAXIMUM', column + 3, n.math('DIVIDE', column + 2, done, gap), 0.0), 1.0)
+            result = n.mix(column + 2, result, shown(k, column + 1), weight)
+        return [use(n, to_linear_group(), max(n.used) + 1, Color=result).outputs['Color']]
+
+    return group('UHUD Gradient %d colours' % count, inputs, [('NodeSocketColor', 'Color')], build)
+
+
+def side_group():
+    def build(n, i):
+        face = n.add('ShaderNodeAttribute', 0, attribute_name='uhud_side').outputs['Fac']
+        off = n.math('ABSOLUTE', 2, n.math('SUBTRACT', 1, face, i['Side']))
+        return [n.mix(4, i['Color'], i['Side color'], n.math('LESS_THAN', 3, off, 0.5))]
+    return group('UHUD Side', [('NodeSocketColor', 'Color'), ('NodeSocketColor', 'Side color'), ('NodeSocketFloat', 'Side')],
+                 [('NodeSocketColor', 'Color')], build)
+
+
+def light_group(light):
+    """The viewer's lighting, for the unlit "exact look". One group per light setting."""
+    def build(n, i):
+        normal = n.add('ShaderNodeNewGeometry', 0).outputs['Normal']
+        intensity = light['ambient']
+        for k, (direction, strength) in enumerate(light['directional']):
+            lit = n.math('MINIMUM', 3, n.math('MAXIMUM', 2, n.vector('DOT_PRODUCT', 1, normal, direction), 0.0), 1.0)
+            intensity = n.math('ADD', 5, n.math('MULTIPLY', 4, lit, strength), intensity)
+        shown = use(n, to_display_group(), 1, Color=i['Color']).outputs['Color']
+        shown = n.vector('MINIMUM', 7, n.scale(6, shown, n.math('MULTIPLY', 5, intensity, 1.05)), (1.0, 1.0, 1.0))
+        emission = n.add('ShaderNodeEmission', 9)
+        n.feed(emission.inputs['Color'], use(n, to_linear_group(), 8, Color=shown).outputs['Color'])
+        return [emission.outputs[0]]
+    name = 'UHUD Viewer Light %08x' % (zlib.crc32(repr((light['ambient'], light['directional'])).encode()))
+    return group(name, [('NodeSocketColor', 'Color')], [('NodeSocketShader', 'Shader')], build)
+
+
+def swatch(c):
+    return tuple(linear(v) for v in c) + (1.0,)
+
+
+def paint_nodes(n, painted, position):
+    """the gradient and side nodes of one object -> the final colour socket (or a plain swatch)"""
+    def local(p):
+        return tuple((p[k] - position[k])*MM for k in range(3))       # object space: colours move with the object
+
+    def fill(number, f, column):
+        kind, a, b, stops = f
+        name = reader.SIDES[number]
         if kind == 'solid':
-            return list(stops[0][1])
-        local = tuple((a[k] - position[k])*MM for k in range(3))
-        offset = vector('SUBTRACT', here, local)
+            return swatch(stops[0][1])
         if kind == 'linear':
-            d = tuple((b[k] - a[k])*MM for k in range(3))
-            t = n.math('DIVIDE', vector('DOT_PRODUCT', offset, d), max(sum(x*x for x in d), 1e-18))
+            where = use(n, linear_group(), column, 190, name + ': direction', From=local(a), To=local(b))
         else:
-            t = n.math('DIVIDE', vector('LENGTH', offset, (0.0, 0.0, 0.0)), max(b[0]*MM, 1e-9))
-        out = list(stops[0][1])
-        for (t0, _), (t1, c1) in zip(stops, stops[1:]):
-            if t1 > t0:
-                w = n.math('MINIMUM', n.math('MAXIMUM', n.math('DIVIDE', n.math('SUBTRACT', t, t0), t1 - t0), 0.0), 1.0)
-            else:
-                w = n.math('GREATER_THAN', t, t0 - 1e-6)
-            out = [n.math('ADD', v, n.math('MULTIPLY', n.math('SUBTRACT', c1[i], v), w)) for i, v in enumerate(out)]
-        return out
+            where = use(n, radial_group(), column, 190, name + ': radius', Center=local(a), Radius=b[0]*MM)
+        values = {'Factor': where.outputs['Factor']}
+        for k, (at, c) in enumerate(stops, 1):
+            values['Color %d' % k] = swatch(c)
+            values['Position %d' % k] = at
+        return use(n, gradient_group(len(stops)), column + 1, 90 + 50*len(stops), name + ': colours', **values).outputs['Color']
 
     fills = dict(painted)
-    result = one(fills.pop(0))
-    for number, fill in fills.items():
-        other = one(fill)
-        here_it_is = n.math('LESS_THAN', n.math('ABSOLUTE', n.math('SUBTRACT', side, float(number))), 0.5)
-        result = [n.math('ADD', v, n.math('MULTIPLY', n.math('SUBTRACT', o, v), here_it_is)) for v, o in zip(result, other)]
+    result = fill(0, fills.pop(0), 0)
+    for step, (number, f) in enumerate(sorted(fills.items())):
+        node = use(n, side_group(), 2 + step, 200, 'side: ' + reader.SIDES[number], Side=float(number))
+        n.feed(node.inputs['Color'], result)
+        n.feed(node.inputs['Side color'], fill(number, f, 0))
+        result = node.outputs['Color']
     return result
 
 
-def exact_material(name, color, light, painted=None, position=None):
-    """Unlit material computing the viewer's shading, so the colours on screen are the same numbers."""
+def material(name, color, light, look, painted=None, position=None):
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
     mat.node_tree.nodes.clear()
     n = Nodes(mat.node_tree)
-    geometry = n.add('ShaderNodeNewGeometry')
-    intensity = light['ambient']
-    for direction, strength in light['directional']:
-        dot = n.add('ShaderNodeVectorMath', operation='DOT_PRODUCT')
-        mat.node_tree.links.new(geometry.outputs['Normal'], dot.inputs[0])
-        dot.inputs[1].default_value = direction
-        lit = n.math('MINIMUM', n.math('MAXIMUM', dot.outputs['Value'], 0.0), 1.0)
-        intensity = n.math('ADD', n.math('MULTIPLY', lit, strength), intensity)
-    base = painted_colour(n, painted, position) if painted else color
-    combine = n.add('ShaderNodeCombineXYZ')
-    for i in range(3):
-        tone = base[i]*1.05 if isinstance(base[i], float) else n.math('MULTIPLY', base[i], 1.05)
-        shown = n.math('MINIMUM', n.math('MULTIPLY', intensity, tone), 1.0)
-        mat.node_tree.links.new(to_linear(n, shown), combine.inputs[i])
-    emission = n.add('ShaderNodeEmission')
-    output = n.add('ShaderNodeOutputMaterial')
-    mat.node_tree.links.new(combine.outputs[0], emission.inputs['Color'])
-    mat.node_tree.links.new(emission.outputs[0], output.inputs['Surface'])
-    mat.diffuse_color = [linear(c) for c in color] + [1.0]
-    return mat
-
-
-def editable_material(name, color, painted=None, position=None):
-    mat = bpy.data.materials.new(name)
-    mat.use_nodes = True
-    base = [linear(c) for c in color] + [1.0]
-    shader = mat.node_tree.nodes['Principled BSDF']
-    shader.inputs['Base Color'].default_value = base
-    shader.inputs['Roughness'].default_value = 0.6
-    if painted:
-        n = Nodes(mat.node_tree)
-        combine = n.add('ShaderNodeCombineXYZ')
-        for i, value in enumerate(painted_colour(n, painted, position)):
-            if isinstance(value, float):
-                combine.inputs[i].default_value = linear(value)
-            else:
-                mat.node_tree.links.new(to_linear(n, value), combine.inputs[i])
-        mat.node_tree.links.new(combine.outputs[0], shader.inputs['Base Color'])
-    mat.diffuse_color = base
+    result = paint_nodes(n, painted, position) if painted else swatch(color)
+    column = max(n.used, default=-1) + 1
+    output = n.add('ShaderNodeOutputMaterial', column + 2)
+    if look == 'EXACT':
+        shader = use(n, light_group(light), column, label='viewer light')
+        n.feed(shader.inputs['Color'], result)
+        mat.node_tree.links.new(shader.outputs['Shader'], output.inputs['Surface'])
+    else:
+        shader = n.add('ShaderNodeBsdfPrincipled', column, 600)
+        shader.inputs['Roughness'].default_value = 0.6
+        n.feed(shader.inputs['Base Color'], result)
+        mat.node_tree.links.new(shader.outputs['BSDF'], output.inputs['Surface'])
+    mat.diffuse_color = swatch(color)
     return mat
 
 
@@ -293,8 +408,7 @@ def import_scene(context, path, look):
         look_key = (color, painted, tuple(o['position']) if painted else None)
         if look_key not in materials:
             name = ('uhud %s' % o['name']) if painted else 'uhud #%02x%02x%02x' % tuple(round(c*255) for c in color)
-            materials[look_key] = (exact_material(name, color, data['light'], painted, o['position']) if look == 'EXACT'
-                                   else editable_material(name, color, painted, o['position']))
+            materials[look_key] = material(name, color, data['light'], look, painted, o['position'])
         key = (o['mesh'], look_key, o['smooth_angle'])
         if key not in meshes:
             points, faces = data['meshes'][o['mesh']]
