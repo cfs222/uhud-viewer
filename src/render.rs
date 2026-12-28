@@ -1,6 +1,6 @@
 //! Scene -> picture. Lighting as in the browser trial; the contact shadow is computed on a reduced
 //! depth image, so its cost does not grow with the width of the shadow.
-use crate::{camera::Camera, geometry, gl::Gl, math::*, scene::Scene};
+use crate::{camera::Camera, geometry, gl::Gl, math::*, scene::{Paint, Scene, MAX_STOPS}};
 use std::ffi::{c_char, c_void};
 
 const TEXTURE_2D: u32 = 0x0DE1;
@@ -13,13 +13,21 @@ const NEAREST: i32 = 0x2600;
 const LINEAR_F: i32 = 0x2601;
 
 const VS: &str = "#version 330 core
-layout(location=0) in vec3 p; layout(location=1) in vec3 n; uniform mat4 M; uniform vec3 eye,F; out vec3 N; out float d;
-void main(){N=n; d=dot(p-eye,F); gl_Position=M*vec4(p,1.0);}";
+layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in float side_no; uniform mat4 M; uniform vec3 eye,F;
+out vec3 N; out float d; out vec3 P; flat out int S;
+void main(){N=n; P=p; S=int(side_no+.5); d=dot(p-eye,F); gl_Position=M*vec4(p,1.0);}";
 const FS: &str = "#version 330 core
-in vec3 N; in float d; uniform vec3 color,L1,L2; uniform float amb,s1,s2,near,far; uniform int side; out vec4 o;
+in vec3 N; in float d; in vec3 P; flat in int S; uniform vec3 color,L1,L2; uniform float amb,s1,s2,near,far; uniform int side; out vec4 o;
+uniform int painted; uniform int kind[7], count[7]; uniform vec3 ga[7], gb[7], col[56]; uniform float at[56];
+vec3 fill(int k){
+ vec3 c=col[k*8]; if(kind[k]==0) return c; float t;
+ if(kind[k]==1){vec3 v=gb[k]-ga[k]; t=dot(P-ga[k],v)/max(dot(v,v),1e-12);} else t=length(P-ga[k])/max(gb[k].x,1e-6);
+ for(int i=1;i<count[k];i++){float a=at[k*8+i-1], b=at[k*8+i]; c=mix(c,col[k*8+i], b>a? clamp((t-a)/(b-a),0.,1.) : step(a,t));}
+ return c;}
 void main(){vec3 n=normalize(N); if(!gl_FrontFacing) n=-n;
  float I=amb+s1*clamp(dot(n,L1),0.,1.)+s2*clamp(dot(n,L2),0.,1.);
- o=vec4(color*I*1.05,1.); gl_FragDepth=side==1? clamp(.5+d/far,0.,1.) : clamp(log2(max(d,near)/near)/log2(far/near),0.,.999999);}";
+ vec3 base=color; if(painted==1) base=fill(kind[S]<0? 0 : S);
+ o=vec4(base*I*1.05,1.); gl_FragDepth=side==1? clamp(.5+d/far,0.,1.) : clamp(log2(max(d,near)/near)/log2(far/near),0.,.999999);}";
 const QUAD: &str = "#version 330 core
 void main(){vec2 p=vec2((gl_VertexID<<1)&2, gl_VertexID&2); gl_Position=vec4(p*2.-1.,0,1);}";
 const DEPTH: &str = "uniform sampler2D Z; uniform float near,far,dmax; uniform int side;
@@ -44,7 +52,7 @@ void main(){vec2 uv=(gl_FragCoord.xy-view_origin)/view_size; vec3 c=texture(C,uv
 struct Program(u32);
 struct Image { tex: u32, fbo: u32 }
 struct Targets { w: i32, h: i32, k: i32, color: u32, depth: u32, fbo: u32, low: [Image; 5], lw: i32, lh: i32 }
-struct Draw { vao: u32, vbo: u32, count: i32, color: [f32; 3], corners: [V3; 8] }
+struct Draw { vao: u32, vbo: u32, count: i32, color: [f32; 3], corners: [V3; 8], paint: Option<Uniforms> }
 
 pub struct Renderer {
     gl: Gl,
@@ -59,6 +67,25 @@ pub struct Renderer {
     marked: Vec<bool>,
     radius: f64,
     size: f64,
+}
+
+/// A paint as the shader wants it; positions relative to the scene centre like the vertices.
+struct Uniforms { kind: [i32; 7], count: [i32; 7], a: [V3; 7], b: [V3; 7], at: [f32; 56], col: [[f32; 3]; 56] }
+
+fn uniforms(p: &Paint, centre: V3) -> Uniforms {
+    let mut u = Uniforms { kind: [-1; 7], count: [0; 7], a: [[0.0; 3]; 7], b: [[0.0; 3]; 7], at: [0.0; 56], col: [[0.0; 3]; 56] };
+    for (k, f) in p.fills.iter().enumerate() {
+        let Some(f) = f else { continue };
+        u.kind[k] = f.kind;
+        u.count[k] = f.stops.len() as i32;
+        u.a[k] = sub(f.a, centre);
+        u.b[k] = if f.kind == 1 { sub(f.b, centre) } else { f.b };
+        for (i, &(t, c)) in f.stops.iter().enumerate() {
+            u.at[k * MAX_STOPS + i] = t;
+            u.col[k * MAX_STOPS + i] = c;
+        }
+    }
+    u
 }
 
 /// Where the picture of a camera goes inside a window, keeping the camera's aspect: x, y, w, h.
@@ -99,7 +126,7 @@ impl Renderer {
             for o in &s.objects {
                 let data = geometry::build(&s.meshes[o.mesh], sub(o.position, centre), o.smooth_angle);
                 let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-                for v in data.chunks_exact(6) {
+                for v in data.chunks_exact(geometry::STRIDE) {
                     for k in 0..3 {
                         lo[k] = lo[k].min(v[k] as f64);
                         hi[k] = hi[k].max(v[k] as f64);
@@ -112,11 +139,12 @@ impl Renderer {
                 (gl.GenBuffers)(1, &mut vbo);
                 (gl.BindBuffer)(0x8892, vbo);
                 (gl.BufferData)(0x8892, (data.len() * 4) as isize, data.as_ptr() as *const c_void, 0x88E4);
-                for (i, off) in [(0u32, 0usize), (1, 12)] {
+                for (i, size, off) in [(0u32, 3, 0usize), (1, 3, 12), (2, 1, 24)] {
                     (gl.EnableVertexAttribArray)(i);
-                    (gl.VertexAttribPointer)(i, 3, FLOAT, 0, 24, off as *const c_void);
+                    (gl.VertexAttribPointer)(i, size, FLOAT, 0, 4 * geometry::STRIDE as i32, off as *const c_void);
                 }
-                self.draws.push(Draw { vao, vbo, count: (data.len() / 6) as i32, color: o.color, corners });
+                self.draws.push(Draw { vao, vbo, count: (data.len() / geometry::STRIDE) as i32, color: o.color, corners,
+                                        paint: o.paint.as_ref().map(|p| uniforms(p, centre)) });
             }
         }
     }
@@ -179,8 +207,25 @@ impl Renderer {
             f1(p, "far", linear_far);
             i1(p, "side", cam.side as i32);
             for (i, d) in self.draws.iter().enumerate() {
-                let c = if self.marked.get(i) == Some(&true) { [1.0, 0.55, 0.1] } else { d.color };
+                let marked = self.marked.get(i) == Some(&true);
+                let c = if marked { [1.0, 0.55, 0.1] } else { d.color };
                 (gl.Uniform3f)(loc(gl, p, "color"), c[0], c[1], c[2]);
+                let paint = d.paint.as_ref().filter(|_| !marked);        // a highlighted object is flat orange
+                i1(p, "painted", paint.is_some() as i32);
+                if let Some(u) = paint {
+                    for k in 0..7 {
+                        i1(p, &format!("kind[{k}]"), u.kind[k]);
+                        if u.kind[k] < 0 { continue; }
+                        i1(p, &format!("count[{k}]"), u.count[k]);
+                        v3(p, &format!("ga[{k}]"), u.a[k]);
+                        v3(p, &format!("gb[{k}]"), u.b[k]);
+                        for i in k * MAX_STOPS..k * MAX_STOPS + u.count[k] as usize {
+                            f1(p, &format!("at[{i}]"), u.at[i] as f64);
+                            let c = u.col[i];
+                            (gl.Uniform3f)(loc(gl, p, &format!("col[{i}]")), c[0], c[1], c[2]);
+                        }
+                    }
+                }
                 (gl.BindVertexArray)(d.vao);
                 (gl.DrawArrays)(TRIANGLES, 0, d.count);
             }

@@ -1,7 +1,7 @@
 """Damaged scene files: the viewer must never crash, and must not accept what it should refuse.
 usage: python tests/damaged.py path/to/uhud-viewer [count]"""
 import io, os, random, struct, subprocess, sys, tempfile, zipfile, json
-exe, count = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 1500
+exe, count = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 1500
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 good = open(os.path.join(root, 'samples', 'room.uhud'), 'rb').read()
 z = zipfile.ZipFile(io.BytesIO(good)); entries = {n: z.read(n) for n in z.namelist()}
@@ -49,6 +49,27 @@ must_refuse = {
     'open surface': mesh_edit(lambda b: put(b, len(b)-4, (struct.unpack_from('<I', b, len(b)-4)[0] + 1) % struct.unpack_from('<I', b, 8)[0])),
     'nan': mesh_edit(lambda b: put(b, 20, 0x7FC00000)),
 }
+# malformed colours: a painted sample, one fault each
+painted = zipfile.ZipFile(os.path.join(root, 'samples', 'paint_a.uhud'))
+painted = {n: painted.read(n) for n in painted.namelist()}
+
+def paint_edit(fn):
+    e = dict(painted); d = json.loads(e['scene.json'])
+    fn(next(o['paint'] for o in d['objects'] if o['name'] == 'steps')['base']); e['scene.json'] = json.dumps(d).encode(); return pack(e)
+for what, fn in {
+        'paint type': lambda f: f.update(type='conic'), 'paint one stop': lambda f: f.update(stops=f['stops'][:1]),
+        'paint nine stops': lambda f: f.update(stops=f['stops'] + f['stops'][-1:]), 'paint order': lambda f: f['stops'].reverse(),
+        'paint position': lambda f: f['stops'][0].__setitem__(0, -1), 'paint colour': lambda f: f['stops'][0].__setitem__(1, [2, 0, 0]),
+        'paint no from': lambda f: f.pop('from'), 'paint radius': lambda f: f.update(type='radial', center=[0, 0, 0], radius=0),
+        'paint text': lambda f: f['stops'][0].__setitem__(1, 'red')}.items():
+    must_refuse[what] = paint_edit(fn)
+e = dict(painted); d = json.loads(e['scene.json']); d['objects'][0]['paint']['middle'] = d['objects'][0]['paint']['base']
+must_refuse['paint side name'] = pack(dict(e, **{'scene.json': json.dumps(d).encode()}))
+if not run(pack(painted)): raise SystemExit('the painted sample is refused')
+if '--cases' in sys.argv:                                       # keep them on disk for the other two readers
+    os.makedirs('cases', exist_ok=True)
+    for n, data in must_refuse.items():
+        if n.startswith('paint'): open('cases/%s.uhud' % n.replace(' ', '_'), 'wb').write(data)
 failures = [n for n, d in must_refuse.items() if run(d)]
 for n, d in (('good', good), ('stored', pack(entries, zipfile.ZIP_STORED))):
     if not run(d): failures.append('refused ' + n)

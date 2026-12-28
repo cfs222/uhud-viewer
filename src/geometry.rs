@@ -46,7 +46,18 @@ pub fn triangulate(p: &[V3], n: V3) -> Vec<[usize; 3]> {
     out
 }
 
-/// interleaved position + normal (6 floats per corner), positions shifted by `offset`
+/// side number of a face with unit normal n (studio/paint.py): 1 top 2 bottom 3 front 4 back 5 left 6 right
+pub fn side_of(n: V3) -> u8 {
+    let [x, y, z] = n.map(f64::abs);
+    if z >= x.max(y) - 1e-3 { if n[2] > 0.0 { 1 } else { 2 } }
+    else if y >= x - 1e-3 { if n[1] < 0.0 { 3 } else { 4 } }
+    else if n[0] < 0.0 { 5 } else { 6 }
+}
+
+/// floats per corner of `build`
+pub const STRIDE: usize = 7;
+
+/// interleaved position + normal + side number, positions shifted by `offset`
 pub fn build(m: &Mesh, offset: V3, smooth_angle: f64) -> Vec<f32> {
     let pts: Vec<V3> = m.points.iter().map(|p| add([p[0] as f64, p[1] as f64, p[2] as f64], offset)).collect();
     let mut faces: Vec<(&[u32], Vec<V3>, V3, V3)> = Vec::with_capacity(m.sizes.len());
@@ -73,6 +84,7 @@ pub fn build(m: &Mesh, offset: V3, smooth_angle: f64) -> Vec<f32> {
             for k in t {
                 out.extend(p[k].iter().map(|&x| x as f32));
                 out.extend(normals[k].iter().map(|&x| x as f32));
+                out.push(side_of(*u) as f32);
             }
         }
     }

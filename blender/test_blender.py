@@ -189,6 +189,37 @@ print('colour: green/red median %.3f (file 0.250), blue/red %.3f (file 0.125)' %
     ratios[len(ratios)//2], sorted(v[2]/v[0] for v in tinted)[len(tinted)//2]))
 check(abs(ratios[len(ratios)//2] - 0.25) < 0.015, 'colour')
 
+# 3b. gradients and side colours: the same numbers as the viewer's reference pictures
+def against(name, width, height, limit, large_limit):
+    s = opened(os.path.join(root, 'samples', name + '.uhud'))
+    mine = [v for row in render(s, name, width, height) for v in row]
+    raw = gzip.decompress(open(os.path.join(root, 'tests', name + '.ppm.gz'), 'rb').read())
+    reference = raw[raw.index(b'255\n') + 4:]
+    differences = [abs(a - b) for a, b in zip(mine, reference)]
+    mean = sum(differences)/len(differences)
+    large = sum(d > 20 for d in differences)/len(differences)
+    print('colours %-8s mean %.2f of 255, %.2f%% over 20' % (name, mean, 100*large))
+    check(len(mine) == len(reference) and mean < limit and large < large_limit, 'colours of ' + name)
+
+
+against('paint_a', 480, 360, 2.0, 0.01)
+against('paint_b', 480, 360, 2.0, 0.01)
+against('colors', 620, 387, 8.0, 0.08)        # the viewer also draws contact shadows
+
+# moving an object in Blender must not slide its colours: same object, moved with its camera, same picture
+s = opened(os.path.join(root, 'samples', 'paint_a.uhud'))
+before = render(s, 'still', 240, 180)
+for obj in s.objects:                   # everything, camera included
+    obj.location.x += 2.5
+moved = render(s, 'moved', 240, 180)
+flat = [abs(a - b) for r1, r2 in zip(before, moved) for a, b in zip(r1, r2)]
+print('colours after moving: mean %.3f of 255' % (sum(flat)/len(flat)))
+check(sum(flat)/len(flat) < 0.5, 'colours slid when the scene moved')
+
+editable = opened(os.path.join(root, 'samples', 'colors.uhud'), look='EDITABLE')
+check(any(n.type == 'ATTRIBUTE' for m in bpy.data.materials if m.use_nodes for n in m.node_tree.nodes), 'side attribute in materials')
+render(editable, 'editable', 310, 194)
+
 # 4. other look, repeated import, damaged file
 editable = opened(sample, look='EDITABLE')
 check(sum(o.type == 'LIGHT' for o in editable.objects) == 2, 'suns in editable mode')

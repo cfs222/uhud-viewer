@@ -2,13 +2,14 @@
 bl_info = {
     "name": "UHUD scene import",
     "author": "UHUD",
-    "version": (0, 2, 0),
+    "version": (0, 3, 0),
     "blender": (3, 6, 0),
     "location": "File > Import > UHUD scene",
     "description": "Opens a scene file as a new scene, seen from the file's camera",
     "category": "Import-Export",
 }
 
+import importlib
 import json
 import math
 import os
@@ -19,6 +20,7 @@ from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix, Vector
 
 from . import reader
+importlib.reload(reader)   # after an update in a running Blender the old reader stays cached
 
 with open(os.path.join(os.path.dirname(__file__), 'format.json'), encoding='utf-8') as _f:
     EXT = json.load(_f)['extension']          # the extension is defined in this file only
@@ -28,6 +30,15 @@ MM = 0.001                                    # file millimetres -> Blender metr
 
 def linear(c):
     return c/12.92 if c <= 0.04045 else ((c + 0.055)/1.055) ** 2.4
+
+
+def newell(p):
+    n = [0.0, 0.0, 0.0]
+    for a, b in zip(p, p[1:] + p[:1]):
+        for k in range(3):
+            i, j = (k + 1) % 3, (k + 2) % 3
+            n[k] += (a[i] - b[i])*(a[j] + b[j])
+    return n
 
 
 def corner_normals(points, faces, smooth_angle):
@@ -63,6 +74,8 @@ def build_mesh(name, points, faces, smooth_angle):
     mesh.use_auto_smooth = True
     mesh.auto_smooth_angle = math.pi
     mesh.normals_split_custom_set(corner_normals(points, faces, smooth_angle))
+    side = mesh.attributes.new('uhud_side', 'FLOAT', 'FACE')      # which side colour a face takes
+    side.data.foreach_set('value', [float(reader.side_of(newell([points[i] for i in f]))) for f in faces])
     mesh.update()
     return mesh
 
@@ -90,7 +103,62 @@ class Nodes:
         return node.outputs[0]
 
 
-def exact_material(name, color, light):
+def to_linear(n, shown):
+    """the exact sRGB -> linear curve, because Blender converts back when it displays"""
+    low = n.math('MULTIPLY', shown, 1/12.92)
+    high = n.math('POWER', n.math('MULTIPLY', n.math('ADD', shown, 0.055), 1/1.055), 2.4)
+    is_low = n.math('LESS_THAN', shown, 0.04045)
+    return n.math('ADD', n.math('MULTIPLY', is_low, low), n.math('MULTIPLY', n.math('SUBTRACT', 1.0, is_low), high))
+
+
+def painted_colour(n, painted, position):
+    """Three sockets: the colour of this point of the surface (display numbers), by the file's rule.
+    Coordinates are the object's own, so the colours stay on the object when it is moved."""
+    links = n.tree.links
+    here = n.add('ShaderNodeTexCoord').outputs['Object']
+    side = n.add('ShaderNodeAttribute')
+    side.attribute_name = 'uhud_side'
+    side = side.outputs['Fac']
+
+    def vector(operation, a, b):
+        node = n.add('ShaderNodeVectorMath', operation=operation)
+        for socket, value in zip(node.inputs, (a, b)):
+            if isinstance(value, tuple):
+                socket.default_value = value
+            else:
+                links.new(value, socket)
+        return node.outputs['Value' if operation in ('DOT_PRODUCT', 'LENGTH') else 'Vector']
+
+    def one(fill):
+        kind, a, b, stops = fill
+        if kind == 'solid':
+            return list(stops[0][1])
+        local = tuple((a[k] - position[k])*MM for k in range(3))
+        offset = vector('SUBTRACT', here, local)
+        if kind == 'linear':
+            d = tuple((b[k] - a[k])*MM for k in range(3))
+            t = n.math('DIVIDE', vector('DOT_PRODUCT', offset, d), max(sum(x*x for x in d), 1e-18))
+        else:
+            t = n.math('DIVIDE', vector('LENGTH', offset, (0.0, 0.0, 0.0)), max(b[0]*MM, 1e-9))
+        out = list(stops[0][1])
+        for (t0, _), (t1, c1) in zip(stops, stops[1:]):
+            if t1 > t0:
+                w = n.math('MINIMUM', n.math('MAXIMUM', n.math('DIVIDE', n.math('SUBTRACT', t, t0), t1 - t0), 0.0), 1.0)
+            else:
+                w = n.math('GREATER_THAN', t, t0 - 1e-6)
+            out = [n.math('ADD', v, n.math('MULTIPLY', n.math('SUBTRACT', c1[i], v), w)) for i, v in enumerate(out)]
+        return out
+
+    fills = dict(painted)
+    result = one(fills.pop(0))
+    for number, fill in fills.items():
+        other = one(fill)
+        here_it_is = n.math('LESS_THAN', n.math('ABSOLUTE', n.math('SUBTRACT', side, float(number))), 0.5)
+        result = [n.math('ADD', v, n.math('MULTIPLY', n.math('SUBTRACT', o, v), here_it_is)) for v, o in zip(result, other)]
+    return result
+
+
+def exact_material(name, color, light, painted=None, position=None):
     """Unlit material computing the viewer's shading, so the colours on screen are the same numbers."""
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
@@ -104,15 +172,12 @@ def exact_material(name, color, light):
         dot.inputs[1].default_value = direction
         lit = n.math('MINIMUM', n.math('MAXIMUM', dot.outputs['Value'], 0.0), 1.0)
         intensity = n.math('ADD', n.math('MULTIPLY', lit, strength), intensity)
+    base = painted_colour(n, painted, position) if painted else color
     combine = n.add('ShaderNodeCombineXYZ')
     for i in range(3):
-        shown = n.math('MINIMUM', n.math('MULTIPLY', intensity, color[i]*1.05), 1.0)
-        # the exact sRGB -> linear curve, because Blender converts back when it displays
-        low = n.math('MULTIPLY', shown, 1/12.92)
-        high = n.math('POWER', n.math('MULTIPLY', n.math('ADD', shown, 0.055), 1/1.055), 2.4)
-        is_low = n.math('LESS_THAN', shown, 0.04045)
-        value = n.math('ADD', n.math('MULTIPLY', is_low, low), n.math('MULTIPLY', n.math('SUBTRACT', 1.0, is_low), high))
-        mat.node_tree.links.new(value, combine.inputs[i])
+        tone = base[i]*1.05 if isinstance(base[i], float) else n.math('MULTIPLY', base[i], 1.05)
+        shown = n.math('MINIMUM', n.math('MULTIPLY', intensity, tone), 1.0)
+        mat.node_tree.links.new(to_linear(n, shown), combine.inputs[i])
     emission = n.add('ShaderNodeEmission')
     output = n.add('ShaderNodeOutputMaterial')
     mat.node_tree.links.new(combine.outputs[0], emission.inputs['Color'])
@@ -121,13 +186,22 @@ def exact_material(name, color, light):
     return mat
 
 
-def editable_material(name, color):
+def editable_material(name, color, painted=None, position=None):
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
     base = [linear(c) for c in color] + [1.0]
     shader = mat.node_tree.nodes['Principled BSDF']
     shader.inputs['Base Color'].default_value = base
     shader.inputs['Roughness'].default_value = 0.6
+    if painted:
+        n = Nodes(mat.node_tree)
+        combine = n.add('ShaderNodeCombineXYZ')
+        for i, value in enumerate(painted_colour(n, painted, position)):
+            if isinstance(value, float):
+                combine.inputs[i].default_value = linear(value)
+            else:
+                mat.node_tree.links.new(to_linear(n, value), combine.inputs[i])
+        mat.node_tree.links.new(combine.outputs[0], shader.inputs['Base Color'])
     mat.diffuse_color = base
     return mat
 
@@ -214,16 +288,18 @@ def import_scene(context, path, look):
 
     materials, meshes = {}, {}
     for o in data['objects']:
-        color = o['color']
-        if color not in materials:
-            name = 'uhud #%02x%02x%02x' % tuple(round(c*255) for c in color)
-            materials[color] = (exact_material(name, color, data['light']) if look == 'EXACT'
-                                else editable_material(name, color))
-        key = (o['mesh'], color, o['smooth_angle'])
+        color, painted = o['color'], o['paint']
+        # a gradient is written in the object's own coordinates, so its material depends on where the object is
+        look_key = (color, painted, tuple(o['position']) if painted else None)
+        if look_key not in materials:
+            name = ('uhud %s' % o['name']) if painted else 'uhud #%02x%02x%02x' % tuple(round(c*255) for c in color)
+            materials[look_key] = (exact_material(name, color, data['light'], painted, o['position']) if look == 'EXACT'
+                                   else editable_material(name, color, painted, o['position']))
+        key = (o['mesh'], look_key, o['smooth_angle'])
         if key not in meshes:
             points, faces = data['meshes'][o['mesh']]
             meshes[key] = build_mesh(o['name'], points, faces, o['smooth_angle'])
-            meshes[key].materials.append(materials[color])
+            meshes[key].materials.append(materials[look_key])
         obj = bpy.data.objects.new(o['name'], meshes[key])
         obj.location = [p*MM for p in o['position']]
         obj['uhud_name'] = o['name']          # Blender may shorten or number the visible name

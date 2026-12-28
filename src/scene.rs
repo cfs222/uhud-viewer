@@ -3,7 +3,13 @@ use crate::{camera::Camera, json, json::Value, math::*, zip};
 use std::collections::{HashMap, HashSet};
 
 pub struct Mesh { pub points: Vec<[f32; 3]>, pub sizes: Vec<u32>, pub indices: Vec<u32> }
-pub struct Object { pub group: Option<String>, pub name: String, pub mesh: usize, pub position: V3, pub color: [f32; 3], pub smooth_angle: f64 }
+/// How one face set is coloured: solid, a linear gradient from `a` to `b`, or radial around `a` (radius in b[0]).
+pub struct Fill { pub kind: i32, pub a: V3, pub b: V3, pub stops: Vec<(f32, [f32; 3])> }
+/// fills[0] = the base colour; 1..=6 = top, bottom, front, back, left, right (studio/paint.py)
+pub struct Paint { pub fills: [Option<Fill>; 7] }
+pub const SIDES: [&str; 7] = ["base", "top", "bottom", "front", "back", "left", "right"];
+pub const MAX_STOPS: usize = 8;
+pub struct Object { pub paint: Option<Box<Paint>>, pub group: Option<String>, pub name: String, pub mesh: usize, pub position: V3, pub color: [f32; 3], pub smooth_angle: f64 }
 pub struct Light { pub ambient: f32, pub to_light: [V3; 2], pub strength: [f32; 2], pub background: [f32; 3] }
 pub struct Scene {
     pub objects: Vec<Object>,
@@ -58,7 +64,11 @@ pub fn load(bytes: &[u8]) -> R<Scene> {
             None => None,
             Some(g) => Some(g.str().filter(|p| valid_path(p)).ok_or_else(|| format!("مجموعة غير صحيحة: {name}"))?.to_string()),
         };
-        objects.push(Object { group, name: name.into(), mesh, position, color: color.map(|x| x as f32), smooth_angle: smooth });
+        let paint = match o.get("paint") {
+            None => None,
+            Some(p) => Some(Box::new(paint(p).ok_or_else(|| format!("ألوان غير صحيحة: {name}"))?)),
+        };
+        objects.push(Object { paint, group, name: name.into(), mesh, position, color: color.map(|x| x as f32), smooth_angle: smooth });
     }
     let l = doc.get("lights").ok_or_else(bad)?;
     let dirs = l.get("directional").and_then(Value::arr).filter(|d| d.len() == 2).ok_or_else(bad)?;
@@ -77,6 +87,41 @@ pub fn load(bytes: &[u8]) -> R<Scene> {
     let mut all = Vec::new();
     for c in cameras { all.push(Camera::from_json(c, centre).ok_or("إعدادات الكاميرا تالفة")?); }
     Ok(Scene { objects, meshes, light, lo, hi, camera: all[0] })
+}
+
+fn colour(v: &Value) -> Option<[f32; 3]> {
+    v.nums::<3>().filter(|c| c.iter().all(|x| (0.0..=1.0).contains(x))).map(|c| c.map(|x| x as f32))
+}
+
+fn fill(f: &Value) -> Option<Fill> {
+    let point = |n: &str| f.get(n).and_then(Value::nums::<3>).filter(|p| p.iter().all(|x| x.is_finite()));
+    let (kind, a, b) = match f.get("type").and_then(Value::str)? {
+        "solid" => return Some(Fill { kind: 0, a: [0.0; 3], b: [0.0; 3], stops: vec![(0.0, colour(f.get("color")?)?)] }),
+        "linear" => (1, point("from")?, point("to")?),
+        "radial" => (2, point("center")?, [f.get("radius").and_then(Value::num).filter(|r| *r > 0.0 && r.is_finite())?, 0.0, 0.0]),
+        _ => return None,
+    };
+    let list = f.get("stops").and_then(Value::arr).filter(|s| (2..=MAX_STOPS).contains(&s.len()))?;
+    let mut stops: Vec<(f32, [f32; 3])> = Vec::with_capacity(list.len());
+    for s in list {
+        let s = s.arr().filter(|s| s.len() == 2)?;
+        let t = s[0].num().filter(|t| (0.0..=1.0).contains(t))? as f32;
+        if stops.last().is_some_and(|last| t < last.0) { return None; }
+        stops.push((t, colour(&s[1])?));
+    }
+    Some(Fill { kind, a, b, stops })
+}
+
+fn paint(p: &Value) -> Option<Paint> {
+    let mut fills: [Option<Fill>; 7] = Default::default();
+    let mut known = 0;
+    for (i, side) in SIDES.iter().enumerate() {
+        if let Some(f) = p.get(side) {
+            fills[i] = Some(fill(f)?);
+            known += 1;
+        }
+    }
+    (fills[0].is_some() && matches!(p, Value::Obj(o) if o.len() == known)).then_some(Paint { fills })
 }
 
 /// "sofa/cushions": 1..16 names, no spaces or control characters (studio/groups.py)

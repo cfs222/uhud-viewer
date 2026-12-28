@@ -27,6 +27,50 @@ def valid_path(p):
             and all(s and not any(c.isspace() or not c.isprintable() and ord(c) < 160 for c in s) for s in p.split('/')))
 
 
+SIDES = ('base', 'top', 'bottom', 'front', 'back', 'left', 'right')
+
+
+def side_of(n):
+    """side number of a face with normal n (studio/paint.py): 1 top 2 bottom 3 front 4 back 5 left 6 right"""
+    length = math.sqrt(sum(v*v for v in n)) or 1.0
+    x, y, z = (abs(v)/length for v in n)
+    if z >= max(x, y) - 1e-3:
+        return 1 if n[2] > 0 else 2
+    if y >= x - 1e-3:
+        return 3 if n[1] < 0 else 4
+    return 5 if n[0] < 0 else 6
+
+
+def colour(x):
+    c = numbers(x, 3)
+    need(all(0 <= v <= 1 for v in c), "bad colour")
+    return tuple(c)
+
+
+def fill(f):
+    kind = f['type']
+    if kind == 'solid':
+        return ('solid', (), (), ((0.0, colour(f['color'])),))
+    if kind == 'linear':
+        a, b = tuple(numbers(f['from'], 3)), tuple(numbers(f['to'], 3))
+    else:
+        need(kind == 'radial' and number(f['radius']) and f['radius'] > 0, "bad fill")
+        a, b = tuple(numbers(f['center'], 3)), (float(f['radius']), 0.0, 0.0)
+    need(isinstance(f['stops'], list) and 2 <= len(f['stops']) <= 8, "bad gradient")
+    stops, last = [], 0.0
+    for s in f['stops']:
+        need(isinstance(s, list) and len(s) == 2 and number(s[0]) and last <= s[0] <= 1, "bad gradient position")
+        last = s[0]
+        stops.append((float(s[0]), colour(s[1])))
+    return (kind, a, b, tuple(stops))
+
+
+def paint(p):
+    """-> ((side number, fill), ...) ; 0 is the base colour"""
+    need(isinstance(p, dict) and 'base' in p and set(p) <= set(SIDES), "bad paint")
+    return tuple((i, fill(p[side])) for i, side in enumerate(SIDES) if side in p)
+
+
 def mesh(data):
     need(len(data) >= 20 and data[:4] == b'CFSM', "not a mesh")
     version, nv, nf, nc = struct.unpack_from('<4I', data, 4)
@@ -114,8 +158,8 @@ def read(path):
                 need(isinstance(name, str) and name and name not in names, "empty or repeated object name")
                 names.add(name)
                 position = numbers(o['position'], 3)
-                color = numbers(o['color'], 3)
-                need(all(0 <= x <= 1 for x in color), "bad colour")
+                color = colour(o['color'])
+                painted = paint(o['paint']) if 'paint' in o else None
                 angle = o['smooth_angle']
                 need(number(angle) and 0 <= angle <= 180, "bad smooth_angle")
                 key = o['mesh']
@@ -129,7 +173,8 @@ def read(path):
                 if 'group' in o:
                     group = o['group']
                     need(valid_path(group), "bad group")
-                objects.append(dict(group=group, name=name, mesh=key, position=position, color=tuple(color), smooth_angle=float(angle)))
+                objects.append(dict(group=group, paint=painted, name=name, mesh=key, position=position, color=color,
+                                    smooth_angle=float(angle)))
             need(scene['cameras'], "no camera")
             cameras = [camera(c) for c in scene['cameras']]
             l = scene['lights']

@@ -14,4 +14,7 @@ for i in range(int(sys.argv[1]) if len(sys.argv) > 1 else 600):
     with open(path, 'wb') as f: f.write(d)
     try: reader.read(path); accepted += 1
     except reader.BadFile: refused += 1           # any other exception fails the test
+painted = reader.read(os.path.join(here, '..', 'samples', 'colors.uhud'))['objects']
+assert sum(1 for o in painted if o['paint']) == 14
+assert [reader.side_of(n) for n in ((0, 0, 1), (0, 0, -1), (0, -1, 0), (0, 1, 0), (-1, 0, 0), (1, 0, 0), (1, 0, 1), (1, -1, 0))] == [1, 2, 3, 4, 5, 6, 1, 3]
 print("reader: sample ok | damaged refused %d, harmless %d" % (refused, accepted))

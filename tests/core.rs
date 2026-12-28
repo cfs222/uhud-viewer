@@ -35,6 +35,22 @@ fn groups_of_the_sample() {
 }
 
 #[test]
+fn painted_samples_open() {
+    let s = scene::load(include_bytes!("../samples/colors.uhud")).unwrap();
+    assert_eq!((s.objects.len(), s.objects.iter().filter(|o| o.paint.is_some()).count()), (51, 14));
+    let s = scene::load(include_bytes!("../samples/paint_a.uhud")).unwrap();
+    let cube = s.objects[0].paint.as_ref().unwrap();
+    assert!(cube.fills.iter().all(Option::is_some));
+}
+
+#[test]
+fn face_sides() {
+    let cases = [([0.0, 0.0, 1.0], 1), ([0.0, 0.0, -1.0], 2), ([0.0, -1.0, 0.0], 3), ([0.0, 1.0, 0.0], 4), ([-1.0, 0.0, 0.0], 5),
+                 ([1.0, 0.0, 0.0], 6), ([0.7071, 0.0, 0.7071], 1), ([0.7071, -0.7071, 0.0], 3)];
+    for (n, side) in cases { assert_eq!(geometry::side_of(n), side, "{n:?}"); }
+}
+
+#[test]
 fn group_paths() {
     for good in ["a", "a/b/c", "أثاث/أريكة"] { assert!(scene::valid_path(good), "{good}"); }
     for bad in ["", "/a", "a/", "a//b", "a b", "a\tb", &["x"; 17].join("/")] { assert!(!scene::valid_path(bad), "{bad:?}"); }
