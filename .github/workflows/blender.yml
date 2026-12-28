@@ -2,7 +2,7 @@ name: blender add-on
 on:
   push:
     branches: [main]
-    paths: ['blender/**', 'format.json', '.github/workflows/blender.yml']
+    paths: ['blender/**', 'format.json', 'tests/*.ppm.gz', 'samples/*.uhud', '.github/workflows/blender.yml']
   workflow_dispatch:
 permissions:
   contents: write
