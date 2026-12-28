@@ -44,6 +44,14 @@ fn painted_samples_open() {
 }
 
 #[test]
+fn material_sample_opens() {
+    let s = scene::load(include_bytes!("../samples/materials.uhud")).unwrap();
+    assert_eq!((s.objects.len(), s.objects.iter().filter(|o| o.material.is_some()).count()), (25, 23));
+    let glass = s.objects.iter().find(|o| o.name == "glass").unwrap().material.unwrap();
+    assert_eq!((glass.transmission, glass.ior), (1.0, 1.45));
+}
+
+#[test]
 fn face_sides() {
     let cases = [([0.0, 0.0, 1.0], 1), ([0.0, 0.0, -1.0], 2), ([0.0, -1.0, 0.0], 3), ([0.0, 1.0, 0.0], 4), ([-1.0, 0.0, 0.0], 5),
                  ([1.0, 0.0, 0.0], 6), ([0.7071, 0.0, 0.7071], 1), ([0.7071, -0.7071, 0.0], 3)];

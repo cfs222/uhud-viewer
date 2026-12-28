@@ -9,7 +9,11 @@ pub struct Fill { pub kind: i32, pub a: V3, pub b: V3, pub stops: Vec<(f32, [f32
 pub struct Paint { pub fills: [Option<Fill>; 7] }
 pub const SIDES: [&str; 7] = ["base", "top", "bottom", "front", "back", "left", "right"];
 pub const MAX_STOPS: usize = 8;
-pub struct Object { pub paint: Option<Box<Paint>>, pub group: Option<String>, pub name: String, pub mesh: usize, pub position: V3, pub color: [f32; 3], pub smooth_angle: f64 }
+/// Surface numbers (studio/material.py); colours come from `color` / `paint`.
+#[derive(Clone, Copy)]
+pub struct Material { pub metallic: f32, pub roughness: f32, pub transmission: f32, pub ior: f32, pub emission: f32, pub coat: f32,
+                      pub emission_color: Option<[f32; 3]> }
+pub struct Object { pub material: Option<Material>, pub paint: Option<Box<Paint>>, pub group: Option<String>, pub name: String, pub mesh: usize, pub position: V3, pub color: [f32; 3], pub smooth_angle: f64 }
 pub struct Light { pub ambient: f32, pub to_light: [V3; 2], pub strength: [f32; 2], pub background: [f32; 3] }
 pub struct Scene {
     pub objects: Vec<Object>,
@@ -68,7 +72,11 @@ pub fn load(bytes: &[u8]) -> R<Scene> {
             None => None,
             Some(p) => Some(Box::new(paint(p).ok_or_else(|| format!("ألوان غير صحيحة: {name}"))?)),
         };
-        objects.push(Object { paint, group, name: name.into(), mesh, position, color: color.map(|x| x as f32), smooth_angle: smooth });
+        let material = match o.get("material") {
+            None | Some(Value::Null) => None,
+            Some(m) => Some(surface(m).ok_or_else(|| format!("خامة غير صحيحة: {name}"))?),
+        };
+        objects.push(Object { material, paint, group, name: name.into(), mesh, position, color: color.map(|x| x as f32), smooth_angle: smooth });
     }
     let l = doc.get("lights").ok_or_else(bad)?;
     let dirs = l.get("directional").and_then(Value::arr).filter(|d| d.len() == 2).ok_or_else(bad)?;
@@ -122,6 +130,15 @@ fn paint(p: &Value) -> Option<Paint> {
         }
     }
     (fills[0].is_some() && matches!(p, Value::Obj(o) if o.len() == known)).then_some(Paint { fills })
+}
+
+fn surface(m: &Value) -> Option<Material> {
+    let n = |key: &str, lo: f64, hi: f64| m.get(key).and_then(Value::num).filter(|x| (lo..=hi).contains(x)).map(|x| x as f32);
+    let emission_color = match m.get("emission_color") { None => None, Some(c) => Some(colour(c)?) };
+    let out = Material { metallic: n("metallic", 0.0, 1.0)?, roughness: n("roughness", 0.0, 1.0)?, transmission: n("transmission", 0.0, 1.0)?,
+                         ior: n("ior", 1.0, 2.5)?, emission: n("emission", 0.0, 10.0)?, coat: n("coat", 0.0, 1.0)?, emission_color };
+    let fields = 6 + emission_color.is_some() as usize;
+    matches!(m, Value::Obj(o) if o.len() == fields).then_some(out)
 }
 
 /// "sofa/cushions": 1..16 names, no spaces or control characters (studio/groups.py)

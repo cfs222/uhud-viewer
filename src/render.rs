@@ -1,6 +1,6 @@
 //! Scene -> picture. Lighting as in the browser trial; the contact shadow is computed on a reduced
 //! depth image, so its cost does not grow with the width of the shadow.
-use crate::{camera::Camera, geometry, gl::Gl, math::*, scene::{Paint, Scene, MAX_STOPS}};
+use crate::{camera::Camera, geometry, gl::Gl, math::*, scene::{Material, Paint, Scene, MAX_STOPS}};
 use std::ffi::{c_char, c_void};
 
 const TEXTURE_2D: u32 = 0x0DE1;
@@ -24,10 +24,48 @@ vec3 fill(int k){
  if(kind[k]==1){vec3 v=gb[k]-ga[k]; t=dot(P-ga[k],v)/max(dot(v,v),1e-12);} else t=length(P-ga[k])/max(gb[k].x,1e-6);
  for(int i=1;i<count[k];i++){float a=at[k*8+i-1], b=at[k*8+i]; c=mix(c,col[k*8+i], b>a? clamp((t-a)/(b-a),0.,1.) : step(a,t));}
  return c;}
+// ---- materials: the same studio and the same formulas as studio/env.py
+uniform int studio, pass, side_cam; uniform vec4 mA; uniform vec2 mB; uniform int own_glow; uniform vec3 glow_color, eye, F;
+const float SH[9]=float[9](1.92046,-0.20372,0.9007,0.01051,0.05655,-0.06831,0.00694,0.01159,0.02144);
+vec3 to_linear(vec3 c){return mix(pow((c+0.055)/1.055,vec3(2.4)), c/12.92, vec3(lessThanEqual(c,vec3(0.04045))));}
+vec3 to_display(vec3 c){c=clamp(c,0.,1.); return mix(1.055*pow(max(c,1e-12),vec3(1./2.4))-0.055, c*12.92, vec3(lessThanEqual(c,vec3(0.0031308))));}
+float studio_gradient(float z){return z>=0.? 0.42+0.38*smoothstep(0.,1.,z) : 0.42-0.32*smoothstep(0.,0.35,-z);}
+float box_light(vec3 d, vec3 b, float amp, float width, float blur){float w=width+blur; return amp*(width/w)*exp((clamp(dot(d,normalize(b)),-1.,1.)-1.)/w);}
+float radiance(vec3 d, float blur){return studio_gradient(d.z*(1.-0.6*clamp(blur,0.,1.)))
+ + box_light(d,vec3(-0.60,-0.65,0.47),2.6,0.060,blur) + box_light(d,vec3(0.78,-0.25,0.57),1.3,0.100,blur) + box_light(d,vec3(0.05,0.82,0.57),0.9,0.035,blur);}
+float diffuse_light(vec3 n){float x=n.x,y=n.y,z=n.z; return max(SH[0]*0.282095+SH[1]*0.488603*y+SH[2]*0.488603*z+SH[3]*0.488603*x+SH[4]*1.092548*x*y
+ +SH[5]*1.092548*y*z+SH[6]*0.315392*(3.*z*z-1.)+SH[7]*1.092548*x*z+SH[8]*0.546274*(x*x-y*y), 0.);}
+// mA = metallic, roughness, transmission, ior; mB = emission, coat
+void surface(vec3 base, vec3 N_, vec3 V, out vec3 lit, out vec3 behind){
+ vec3 albedo=to_linear(base); float metal=mA.x, rough=mA.y, trans=mA.z, ior=mA.w;
+ float nv=clamp(dot(N_,V),1e-4,1.); vec3 R=normalize(2.*nv*N_-V);
+ vec3 f0=vec3(pow((ior-1.)/(ior+1.),2.)*(1.-metal))+albedo*metal;
+ vec3 Fr=f0+(max(vec3(1.-rough),f0)-f0)*pow(1.-nv,5.);
+ float clear=trans*(1.-metal)*(1.-0.75*rough);
+ vec3 body=albedo*(1.-metal)*(1.-clear)*(1.-Fr);
+ lit=body*diffuse_light(N_)+Fr*radiance(R,rough*rough);
+ float a=max(rough*rough,0.02);
+ for(int i=0;i<2;i++){
+  vec3 L=i==0? L1:L2; float strength=i==0? s1:s2;
+  float nl=clamp(dot(N_,L),0.,1.); vec3 H=normalize(V+L); float nh=clamp(dot(N_,H),0.,1.), vh=clamp(dot(V,H),0.,1.);
+  float den=nh*nh*(a*a-1.)+1.; float D=a*a/(3.14159265*den*den); float k=a/2.; float G=(nl/(nl*(1.-k)+k))*(nv/(nv*(1.-k)+k));
+  vec3 spec=D*G*(f0+(1.-f0)*pow(1.-vh,5.))/max(4.*nl*nv,1e-6);
+  lit+=(body+min(spec*3.14159265,vec3(8.)))*nl*strength;}
+ float coat=mB.y*(0.04+0.96*pow(1.-nv,5.));
+ lit=lit*(1.-coat)+vec3(coat*radiance(R,0.0009));
+ if(mB.x>0.) lit+=to_linear(own_glow==1? glow_color : base)*mB.x;
+ behind=clear*(1.-Fr)*albedo*(1.-coat);}
 void main(){vec3 n=normalize(N); if(!gl_FrontFacing) n=-n;
  float I=amb+s1*clamp(dot(n,L1),0.,1.)+s2*clamp(dot(n,L2),0.,1.);
  vec3 base=color; if(painted==1) base=fill(kind[S]<0? 0 : S);
- o=vec4(base*I*1.05,1.); gl_FragDepth=side==1? clamp(.5+d/far,0.,1.) : clamp(log2(max(d,near)/near)/log2(far/near),0.,.999999);}";
+ o=vec4(base*I*1.05,1.);
+ if(studio==1){
+  vec3 lit, behind; vec3 V=side_cam==1? -F : normalize(eye-P);
+  surface(base,n,V,lit,behind);
+  if(pass>0 && !gl_FrontFacing) discard;
+  o=vec4(to_display(pass==1? behind : lit),1.);
+ }
+ gl_FragDepth=side==1? clamp(.5+d/far,0.,1.) : clamp(log2(max(d,near)/near)/log2(far/near),0.,.999999);}";
 const QUAD: &str = "#version 330 core
 void main(){vec2 p=vec2((gl_VertexID<<1)&2, gl_VertexID&2); gl_Position=vec4(p*2.-1.,0,1);}";
 const DEPTH: &str = "uniform sampler2D Z; uniform float near,far,dmax; uniform int side;
@@ -52,7 +90,7 @@ void main(){vec2 uv=(gl_FragCoord.xy-view_origin)/view_size; vec3 c=texture(C,uv
 struct Program(u32);
 struct Image { tex: u32, fbo: u32 }
 struct Targets { w: i32, h: i32, k: i32, color: u32, depth: u32, fbo: u32, low: [Image; 5], lw: i32, lh: i32 }
-struct Draw { vao: u32, vbo: u32, count: i32, color: [f32; 3], corners: [V3; 8], paint: Option<Uniforms> }
+struct Draw { vao: u32, vbo: u32, count: i32, color: [f32; 3], corners: [V3; 8], paint: Option<Uniforms>, material: Option<Material> }
 
 pub struct Renderer {
     gl: Gl,
@@ -144,7 +182,7 @@ impl Renderer {
                     (gl.VertexAttribPointer)(i, size, FLOAT, 0, 4 * geometry::STRIDE as i32, off as *const c_void);
                 }
                 self.draws.push(Draw { vao, vbo, count: (data.len() / geometry::STRIDE) as i32, color: o.color, corners,
-                                        paint: o.paint.as_ref().map(|p| uniforms(p, centre)) });
+                                        paint: o.paint.as_ref().map(|p| uniforms(p, centre)), material: o.material });
             }
         }
     }
@@ -206,7 +244,15 @@ impl Renderer {
             f1(p, "near", cam.near);
             f1(p, "far", linear_far);
             i1(p, "side", cam.side as i32);
-            for (i, d) in self.draws.iter().enumerate() {
+            // materials: the studio lights the whole scene; glass is drawn after the solids (multiply, then add:
+            // both orders-independent, so nothing has to be sorted)
+            let studio = self.draws.iter().any(|d| d.material.is_some());
+            i1(p, "studio", studio as i32);
+            i1(p, "side_cam", cam.side as i32);
+            let matte = Material { metallic: 0.0, roughness: 0.6, transmission: 0.0, ior: 1.45, emission: 0.0, coat: 0.0, emission_color: None };
+            let is_glass = |i: usize, d: &Draw| self.marked.get(i) != Some(&true)
+                && d.material.is_some_and(|m| m.transmission > 0.0 && m.metallic < 1.0);
+            let draw = |i: usize, d: &Draw| {
                 let marked = self.marked.get(i) == Some(&true);
                 let c = if marked { [1.0, 0.55, 0.1] } else { d.color };
                 (gl.Uniform3f)(loc(gl, p, "color"), c[0], c[1], c[2]);
@@ -226,8 +272,28 @@ impl Renderer {
                         }
                     }
                 }
+                i1(p, "studio", (studio && !marked) as i32);
+                let m = d.material.unwrap_or(matte);
+                (gl.Uniform4f)(loc(gl, p, "mA"), m.metallic, m.roughness, m.transmission, m.ior);
+                (gl.Uniform2f)(loc(gl, p, "mB"), m.emission, m.coat);
+                i1(p, "own_glow", m.emission_color.is_some() as i32);
+                let g = m.emission_color.unwrap_or_default();
+                (gl.Uniform3f)(loc(gl, p, "glow_color"), g[0], g[1], g[2]);
                 (gl.BindVertexArray)(d.vao);
                 (gl.DrawArrays)(TRIANGLES, 0, d.count);
+            };
+            i1(p, "pass", 0);
+            for (i, d) in self.draws.iter().enumerate().filter(|(i, d)| !is_glass(*i, d)) { draw(i, d); }
+            if self.draws.iter().enumerate().any(|(i, d)| is_glass(i, d)) {
+                (gl.DepthMask)(0);
+                (gl.Enable)(0x0BE2);
+                for (pass, from, to) in [(1, 0x0306, 0), (2, 1, 1)] {
+                    i1(p, "pass", pass);
+                    (gl.BlendFunc)(from, to);
+                    for (i, d) in self.draws.iter().enumerate().filter(|(i, d)| is_glass(*i, d)) { draw(i, d); }
+                }
+                (gl.Disable)(0x0BE2);
+                (gl.DepthMask)(1);
             }
             (gl.Disable)(0x0B71);
             (gl.BindVertexArray)(self.empty);

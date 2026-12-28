@@ -71,6 +71,19 @@ def paint(p):
     return tuple((i, fill(p[side])) for i, side in enumerate(SIDES) if side in p)
 
 
+SURFACE = (('metallic', 0, 1), ('roughness', 0, 1), ('transmission', 0, 1), ('ior', 1, 2.5), ('emission', 0, 10), ('coat', 0, 1))
+
+
+def surface(m):
+    """-> (metallic, roughness, transmission, ior, emission, coat, glow colour or None)"""
+    need(isinstance(m, dict) and set(m) - {'emission_color'} == {k for k, _, _ in SURFACE}, "bad material")
+    values = []
+    for key, lo, hi in SURFACE:
+        need(number(m[key]) and lo <= m[key] <= hi, "bad material " + key)
+        values.append(float(m[key]))
+    return tuple(values) + (colour(m['emission_color']) if 'emission_color' in m else None,)
+
+
 def mesh(data):
     need(len(data) >= 20 and data[:4] == b'CFSM', "not a mesh")
     version, nv, nf, nc = struct.unpack_from('<4I', data, 4)
@@ -160,6 +173,7 @@ def read(path):
                 position = numbers(o['position'], 3)
                 color = colour(o['color'])
                 painted = paint(o['paint']) if 'paint' in o else None
+                made_of = None if o.get('material') is None else surface(o['material'])
                 angle = o['smooth_angle']
                 need(number(angle) and 0 <= angle <= 180, "bad smooth_angle")
                 key = o['mesh']
@@ -173,7 +187,7 @@ def read(path):
                 if 'group' in o:
                     group = o['group']
                     need(valid_path(group), "bad group")
-                objects.append(dict(group=group, paint=painted, name=name, mesh=key, position=position, color=color,
+                objects.append(dict(material=made_of, group=group, paint=painted, name=name, mesh=key, position=position, color=color,
                                     smooth_angle=float(angle)))
             need(scene['cameras'], "no camera")
             cameras = [camera(c) for c in scene['cameras']]

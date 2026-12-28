@@ -148,10 +148,10 @@ for name, camera in cameras.items():
 
 
 # 3. pictures (Cycles, because it renders without a graphics card; the materials are unlit)
-def render(scene, name, width, height):
+def render(scene, name, width, height, samples=16):
     scene.render.engine = 'CYCLES'
     scene.cycles.device = 'CPU'
-    scene.cycles.samples = 16
+    scene.cycles.samples = samples
     scene.cycles.use_denoising = False
     scene.cycles.filter_width = 1.0
     scene.cycles.use_adaptive_sampling = False
@@ -254,6 +254,58 @@ drawn = [v for v in drawn if v != (255, 255, 255)]
 green = sum(v[1] > v[0] + 20 and v[1] > v[2] + 20 for v in drawn)/len(drawn)
 print('after setting every swatch to green: %.0f%% of the objects are green' % (100*green))
 check(green > 0.9 and before != after, 'swatches do not drive the colour')
+
+# 3d. materials: Blender renders them physically, the viewer approximates -> compare object by object
+path = os.path.join(root, 'samples', 'materials.uhud')
+s = opened(path)
+objects = reader.read(path)['objects']
+check(s.world.node_tree.nodes.get('Group') is not None and s.eevee.use_ssr_refraction, 'studio world / refraction')
+for o in objects:
+    obj = next(x for x in s.objects if x.get('uhud_name') == o['name'])
+    mat = obj.material_slots[0].material
+    shader = next(n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    want = o['material'] or uhud_blender.MATTE
+    got = [shader.inputs[k].default_value for k in ('Metallic', 'Roughness', 'Transmission', 'IOR', 'Emission Strength', 'Clearcoat')]
+    check(all(abs(a - b) < 1e-5 for a, b in zip(got, want[:6])), 'numbers of ' + o['name'])
+    places = [tuple(n.location) for n in mat.node_tree.nodes]
+    check(len(places) == len(set(places)) and len(places) <= 14, 'tree of ' + o['name'])
+check(all(l.is_valid for g in bpy.data.node_groups for l in g.links) and all(l.is_valid for l in s.world.node_tree.links),
+      'invalid link')
+rows = render(s, 'materials', 640, 480, samples=96)
+raw = gzip.decompress(open(os.path.join(root, 'tests', 'materials.ppm.gz'), 'rb').read())
+reference = raw[raw.index(b'255\n') + 4:]
+mine = [v for row in rows for v in row]
+differences = [abs(a - b) for a, b in zip(mine, reference)]
+print('materials against the viewer: mean %.2f of 255, %.2f%% over 40' % (
+    sum(differences)/len(differences), 100*sum(d > 40 for d in differences)/len(differences)))
+camera_ = reader.read(path)['camera']
+for o in objects:
+    points, _ = data_of = reader.read(path)['meshes'][o['mesh']]
+    centre = [o['position'][k] + (min(p[k] for p in points) + max(p[k] for p in points))/2 for k in range(3)]
+    if o['name'] in ('floor', 'stripe'):
+        continue
+    x, y = (int(v) for v in formula(camera_, centre))
+
+    def patch(values):
+        return [round(sum(values[3*((y + j)*640 + x + i) + k] for i in range(-12, 13) for j in range(-12, 13))/625)
+                for k in range(3)]
+    a, b = patch(mine), patch(reference)
+    print('  %-15s blender %-16s viewer %-16s' % (o['name'], a, b))
+    check(max(abs(i - j) for i, j in zip(a, b)) < 70, 'material far from the viewer: ' + o['name'])
+check(sum(differences)/len(differences) < 14, 'materials differ')
+flat = opened(path, look='EXACT')
+check(not any(o.type == 'LIGHT' for o in flat.objects), 'flat look has no lamps')
+
+# a closed room with materials: how bright is it inside, against the viewer?
+def steelify(d):
+    for o in d['objects']:
+        o['material'] = dict(metallic=0, roughness=0.6, transmission=0, ior=1.45, emission=0, coat=0)
+room = render(opened(variant('matte_room', steelify)), 'matte_room', 310, 194, samples=64)
+values = [v for row in room for v in row]
+raw = gzip.decompress(open(os.path.join(root, 'tests', 'reference.ppm.gz'), 'rb').read())
+reference = raw[raw.index(b'255\n') + 4:]
+print('room with materials: mean brightness blender %.0f, flat reference %.0f' % (sum(values)/len(values),
+                                                                              sum(reference)/len(reference)))
 
 # 4. other look, repeated import, damaged file
 editable = opened(sample, look='EDITABLE')

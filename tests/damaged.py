@@ -65,6 +65,15 @@ for what, fn in {
     must_refuse[what] = paint_edit(fn)
 e = dict(painted); d = json.loads(e['scene.json']); d['objects'][0]['paint']['middle'] = d['objects'][0]['paint']['base']
 must_refuse['paint side name'] = pack(dict(e, **{'scene.json': json.dumps(d).encode()}))
+# malformed materials
+shiny = zipfile.ZipFile(os.path.join(root, 'samples', 'materials.uhud'))
+shiny = {n: shiny.read(n) for n in shiny.namelist()}
+for what, fn in {'paint mat range': lambda m: m.update(metallic=2), 'paint mat text': lambda m: m.update(roughness='x'),
+                 'paint mat ior': lambda m: m.update(ior=0.5), 'paint mat missing': lambda m: m.pop('coat'),
+                 'paint mat extra': lambda m: m.update(sheen=1), 'paint mat glow': lambda m: m.update(emission_color=[2, 0, 0])}.items():
+    d = json.loads(shiny['scene.json']); fn(next(o['material'] for o in d['objects'] if o['name'] == 'steel'))
+    must_refuse[what] = pack(dict(shiny, **{'scene.json': json.dumps(d).encode()}))
+if not run(pack(shiny)): raise SystemExit('the material sample is refused')
 if not run(pack(painted)): raise SystemExit('the painted sample is refused')
 if '--cases' in sys.argv:                                       # keep them on disk for the other two readers
     os.makedirs('cases', exist_ok=True)

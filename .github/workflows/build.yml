@@ -38,7 +38,7 @@ jobs:
           if ($p.ExitCode) { exit 1 }
           python tests\compare.py shot.ppm
           if ($LASTEXITCODE) { exit 1 }
-          foreach ($c in @(@("colors", "620 387"), @("paint_a", "480 360"), @("paint_b", "480 360"))) {
+          foreach ($c in @(@("colors", "620 387"), @("paint_a", "480 360"), @("paint_b", "480 360"), @("materials", "640 480"))) {
             $p = Start-Process gltest\uhud-viewer.exe -ArgumentList "--screenshot samples\$($c[0]).uhud $($c[0]).ppm $($c[1])" -Wait -PassThru
             if ($p.ExitCode) { exit 1 }
             python tests\compare.py "$($c[0]).ppm" $c[0]
@@ -68,7 +68,7 @@ jobs:
           $ext = (Get-Content format.json | ConvertFrom-Json).extension
           New-Item -ItemType Directory dist, portable\samples | Out-Null
           Copy-Item target\release\uhud-viewer.exe, installer\README.txt portable
-          Copy-Item "samples\room.$ext", "samples\colors.$ext" portable\samples
+          Copy-Item "samples\room.$ext", "samples\colors.$ext", "samples\materials.$ext" portable\samples
           Compress-Archive portable\* "dist\uhud-viewer-$version-portable-x64.zip"
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }

@@ -2,7 +2,7 @@
 bl_info = {
     "name": "UHUD scene import",
     "author": "UHUD",
-    "version": (0, 3, 1),
+    "version": (0, 4, 0),
     "blender": (3, 6, 0),
     "location": "File > Import > UHUD scene",
     "description": "Opens a scene file as a new scene, seen from the file's camera",
@@ -300,7 +300,76 @@ def paint_nodes(n, painted, position):
     return result
 
 
-def material(name, color, light, look, painted=None, position=None):
+# ---------- the studio that materials reflect (studio/env.py)
+ZENITH, HORIZON, FLOOR = 0.80, 0.42, 0.10
+BOXES = (((-0.60, -0.65, 0.47), 2.6, 0.060), ((0.78, -0.25, 0.57), 1.3, 0.100), ((0.05, 0.82, 0.57), 0.9, 0.035))
+MATTE = (0.0, 0.6, 0.0, 1.45, 0.0, 0.0, None)
+
+
+def studio_group():
+    """grey sky above, dark floor below and three soft boxes"""
+    def build(n, i):
+        direction = n.vector('NORMALIZE', 1, n.add('ShaderNodeTexCoord', 0).outputs['Generated'])
+        split = n.add('ShaderNodeSeparateXYZ', 2)
+        n.feed(split.inputs[0], direction)
+        z = split.outputs['Z']
+
+        def ramp(value, start, end, column):
+            node = n.add('ShaderNodeMapRange', column, 320, interpolation_type='SMOOTHSTEP')
+            for socket, x in (('From Min', start), ('From Max', end), ('To Min', 0.0), ('To Max', 1.0)):
+                n.feed(node.inputs[socket], x)
+            n.feed(node.inputs['Value'], value)
+            return node.outputs['Result']
+
+        up = n.math('ADD', 5, n.math('MULTIPLY', 4, ramp(z, 0.0, 1.0, 3), ZENITH - HORIZON), HORIZON)
+        down = n.math('SUBTRACT', 5, HORIZON,
+                      n.math('MULTIPLY', 4, ramp(n.math('MULTIPLY', 3, z, -1.0), 0.0, 0.35, 3), HORIZON - FLOOR))
+        above = n.math('GREATER_THAN', 5, z, 0.0)
+        total = n.math('ADD', 7, n.math('MULTIPLY', 6, above, up),
+                       n.math('MULTIPLY', 6, n.math('SUBTRACT', 5, 1.0, above), down))
+        for k, (box, strength, width) in enumerate(BOXES):
+            length = math.sqrt(sum(v*v for v in box))
+            facing = n.vector('DOT_PRODUCT', 2, direction, tuple(v/length for v in box))
+            fall = n.math('EXPONENT', 4, n.math('DIVIDE', 3, n.math('SUBTRACT', 2, facing, 1.0), width))
+            total = n.math('ADD', 8 + k, total, n.math('MULTIPLY', 6, fall, strength))
+        grey = n.add('ShaderNodeCombineXYZ', 11)
+        for socket in grey.inputs:
+            n.feed(socket, total)
+        return [grey.outputs[0]]
+    return group('UHUD Studio', [], [('NodeSocketColor', 'Color')], build)
+
+
+def studio_world(world, background):
+    """the camera sees the plain background; reflections and light come from the studio"""
+    tree = world.node_tree
+    tree.nodes.clear()
+    n = Nodes(tree)
+    studio = use(n, studio_group(), 0, label='studio').outputs['Color']
+    seen = n.add('ShaderNodeLightPath', 0, 400).outputs['Is Camera Ray']
+    mixed = n.mix(1, studio, tuple(background[:3]), seen)
+    shader = n.add('ShaderNodeBackground', 4)
+    n.feed(shader.inputs['Color'], mixed)
+    output = n.add('ShaderNodeOutputWorld', 5)
+    tree.links.new(shader.outputs[0], output.inputs['Surface'])
+
+
+def set_surface(n, shader, made_of):
+    metallic, roughness, transmission, ior, emission, coat, glow = made_of
+    for name, value in (('Metallic', metallic), ('Roughness', roughness), ('Transmission', transmission), ('IOR', ior),
+                        ('Specular', ((ior - 1)/(ior + 1))**2/0.08), ('Clearcoat', coat), ('Clearcoat Roughness', 0.03),
+                        ('Emission Strength', emission)):
+        shader.inputs[name].default_value = value
+    if emission:
+        base = shader.inputs['Base Color']
+        if glow:
+            shader.inputs['Emission'].default_value = swatch(glow)
+        elif base.is_linked:
+            n.tree.links.new(base.links[0].from_socket, shader.inputs['Emission'])
+        else:
+            shader.inputs['Emission'].default_value = base.default_value
+
+
+def material(name, color, light, look, painted=None, position=None, made_of=None):
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
     mat.node_tree.nodes.clear()
@@ -314,8 +383,10 @@ def material(name, color, light, look, painted=None, position=None):
         mat.node_tree.links.new(shader.outputs['Shader'], output.inputs['Surface'])
     else:
         shader = n.add('ShaderNodeBsdfPrincipled', column, 600)
-        shader.inputs['Roughness'].default_value = 0.6
         n.feed(shader.inputs['Base Color'], result)
+        set_surface(n, shader, made_of or MATTE)
+        if made_of and made_of[2] > 0:
+            mat.use_screen_refraction = True          # EEVEE: see through glass
         mat.node_tree.links.new(shader.outputs['BSDF'], output.inputs['Surface'])
     mat.diffuse_color = swatch(color)
     return mat
@@ -360,7 +431,7 @@ def make_camera(scene, collection, cam, lo, hi):
     return obj
 
 
-def setup_scene(scene, light, look):
+def setup_scene(scene, light, look, studio=False):
     scene.unit_settings.system = 'METRIC'
     scene.unit_settings.scale_length = 1.0
     scene.unit_settings.length_unit = 'MILLIMETERS'
@@ -379,13 +450,20 @@ def setup_scene(scene, light, look):
     background.inputs['Strength'].default_value = 1.0 if look == 'EXACT' else light['ambient']
     world.color = color[:3]
     scene.world = world
+    if studio:
+        studio_world(world, color)
+        scene.eevee.use_ssr = True
+        scene.eevee.use_ssr_refraction = True
 
 
 def import_scene(context, path, look):
     data = reader.read(path)                  # everything is checked before anything is created
     stem = os.path.splitext(os.path.basename(path))[0]
     scene = bpy.data.scenes.new(stem)
-    setup_scene(scene, data['light'], look)
+    studio = look != 'EXACT' and any(o['material'] for o in data['objects'])
+    if look == 'AUTO':
+        look = 'EDITABLE' if studio else 'EXACT'
+    setup_scene(scene, data['light'], look, studio)
     collection = bpy.data.collections.new(stem)
     scene.collection.children.link(collection)
 
@@ -405,10 +483,11 @@ def import_scene(context, path, look):
     for o in data['objects']:
         color, painted = o['color'], o['paint']
         # a gradient is written in the object's own coordinates, so its material depends on where the object is
-        look_key = (color, painted, tuple(o['position']) if painted else None)
+        made_of = o['material'] if studio else None
+        look_key = (color, painted, tuple(o['position']) if painted else None, made_of)
         if look_key not in materials:
             name = ('uhud %s' % o['name']) if painted else 'uhud #%02x%02x%02x' % tuple(round(c*255) for c in color)
-            materials[look_key] = material(name, color, data['light'], look, painted, o['position'])
+            materials[look_key] = material(name, color, data['light'], look, painted, o['position'], made_of)
         key = (o['mesh'], look_key, o['smooth_angle'])
         if key not in meshes:
             points, faces = data['meshes'][o['mesh']]
@@ -426,6 +505,9 @@ def import_scene(context, path, look):
         for i, (direction, strength) in enumerate(data['light']['directional']):
             sun = bpy.data.lights.new('sun %d' % (i + 1), 'SUN')
             sun.energy = strength*math.pi
+            if studio:                        # the viewer's suns cast no shadows: a closed room stays lit
+                sun.use_shadow = False
+                sun.cycles.cast_shadow = False
             obj = bpy.data.objects.new(sun.name, sun)
             obj.rotation_euler = Vector(direction).to_track_quat('Z', 'Y').to_euler()
             collection.objects.link(obj)
@@ -453,8 +535,9 @@ class IMPORT_SCENE_OT_uhud(bpy.types.Operator, ImportHelper):
 
     filename_ext = '.' + EXT
     filter_glob: StringProperty(default='*.' + EXT, options={'HIDDEN'})
-    look: EnumProperty(name='Materials', default='EXACT', items=[
-        ('EXACT', 'Exact look', 'Same colours and shading as the viewer (unlit materials)'),
+    look: EnumProperty(name='Materials', default='AUTO', items=[
+        ('AUTO', 'Automatic', 'Realistic when the file has materials, otherwise the exact look of the viewer'),
+        ('EXACT', 'Flat exact look', 'Colours and simple shading of the viewer, materials ignored'),
         ('EDITABLE', 'Editable materials', 'Principled materials and two sun lamps, for further work')])
 
     def execute(self, context):

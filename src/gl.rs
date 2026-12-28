@@ -26,6 +26,8 @@ gl! {
     BindFramebuffer(t: u32, f: u32);
     BindTexture(t: u32, x: u32);
     BindVertexArray(a: u32);
+    BlendFunc(s: u32, d: u32);
+    DepthMask(on: u8);
     BufferData(t: u32, size: isize, data: *const c_void, usage: u32);
     CheckFramebufferStatus(t: u32) -> u32;
     Clear(m: u32);
@@ -65,6 +67,7 @@ gl! {
     Uniform2i(l: i32, a: i32, b: i32);
     Uniform2f(l: i32, a: f32, b: f32);
     Uniform3f(l: i32, a: f32, b: f32, c: f32);
+    Uniform4f(l: i32, a: f32, b: f32, c: f32, d: f32);
     UniformMatrix4fv(l: i32, n: i32, transpose: u8, v: *const f32);
     UseProgram(p: u32);
     VertexAttribPointer(i: u32, size: i32, ty: u32, norm: u8, stride: i32, ptr: *const c_void);
