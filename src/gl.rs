@@ -26,13 +26,12 @@ gl! {
     BindFramebuffer(t: u32, f: u32);
     BindTexture(t: u32, x: u32);
     BindVertexArray(a: u32);
-    BlendFunc(s: u32, d: u32);
-    DepthMask(on: u8);
     BufferData(t: u32, size: isize, data: *const c_void, usage: u32);
     CheckFramebufferStatus(t: u32) -> u32;
     Clear(m: u32);
     ClearColor(r: f32, g: f32, b: f32, a: f32);
     CompileShader(s: u32);
+    CopyTexSubImage2D(t: u32, level: i32, x_to: i32, y_to: i32, x: i32, y: i32, w: i32, h: i32);
     CreateProgram() -> u32;
     CreateShader(t: u32) -> u32;
     DeleteBuffers(n: i32, p: *const u32);

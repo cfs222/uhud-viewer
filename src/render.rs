@@ -25,7 +25,7 @@ vec3 fill(int k){
  for(int i=1;i<count[k];i++){float a=at[k*8+i-1], b=at[k*8+i]; c=mix(c,col[k*8+i], b>a? clamp((t-a)/(b-a),0.,1.) : step(a,t));}
  return c;}
 // ---- materials: the same studio and the same formulas as studio/env.py
-uniform int studio, pass, side_cam; uniform vec4 mA; uniform vec2 mB; uniform int own_glow; uniform vec3 glow_color, eye, F;
+uniform int studio, glass, side_cam; uniform sampler2D Bg; uniform vec4 mA; uniform vec2 mB; uniform int own_glow; uniform vec3 glow_color, eye, F;
 const float SH[9]=float[9](1.92046,-0.20372,0.9007,0.01051,0.05655,-0.06831,0.00694,0.01159,0.02144);
 vec3 to_linear(vec3 c){return mix(pow((c+0.055)/1.055,vec3(2.4)), c/12.92, vec3(lessThanEqual(c,vec3(0.04045))));}
 vec3 to_display(vec3 c){c=clamp(c,0.,1.); return mix(1.055*pow(max(c,1e-12),vec3(1./2.4))-0.055, c*12.92, vec3(lessThanEqual(c,vec3(0.0031308))));}
@@ -62,8 +62,12 @@ void main(){vec3 n=normalize(N); if(!gl_FrontFacing) n=-n;
  if(studio==1){
   vec3 lit, behind; vec3 V=side_cam==1? -F : normalize(eye-P);
   surface(base,n,V,lit,behind);
-  if(pass>0 && !gl_FrontFacing) discard;
-  o=vec4(to_display(pass==1? behind : lit),1.);
+  if(glass==1){
+   // what is behind was copied before this object: tint it and add the surface's own light, in linear light
+   if(!gl_FrontFacing) discard;
+   lit+=to_linear(texelFetch(Bg,ivec2(gl_FragCoord.xy),0).rgb)*behind;
+  }
+  o=vec4(to_display(lit),1.);
  }
  gl_FragDepth=side==1? clamp(.5+d/far,0.,1.) : clamp(log2(max(d,near)/near)/log2(far/near),0.,.999999);}";
 const QUAD: &str = "#version 330 core
@@ -89,7 +93,7 @@ void main(){vec2 uv=(gl_FragCoord.xy-view_origin)/view_size; vec3 c=texture(C,uv
 
 struct Program(u32);
 struct Image { tex: u32, fbo: u32 }
-struct Targets { w: i32, h: i32, k: i32, color: u32, depth: u32, fbo: u32, low: [Image; 5], lw: i32, lh: i32 }
+struct Targets { w: i32, h: i32, k: i32, color: u32, depth: u32, behind: u32, solid: u32, fbo: u32, low: [Image; 5], lw: i32, lh: i32 }
 struct Draw { vao: u32, vbo: u32, count: i32, color: [f32; 3], corners: [V3; 8], paint: Option<Uniforms>, material: Option<Material> }
 
 pub struct Renderer {
@@ -215,12 +219,12 @@ impl Renderer {
             (gl.BindTexture)(TEXTURE_2D, tex);
             (gl.Uniform1i)(loc(gl, p, name), unit as i32);
         };
-        let depth_uniforms = |p: &Program| {
+        let depth_uniforms = |p: &Program, z: u32| {
             f1(p, "near", cam.near);
             f1(p, "far", linear_far);
             f1(p, "dmax", dmax);
             i1(p, "side", cam.side as i32);
-            bind(p, 0, "Z", t.depth);
+            bind(p, 0, "Z", z);
         };
         unsafe {
             // 1. colour and depth
@@ -244,8 +248,7 @@ impl Renderer {
             f1(p, "near", cam.near);
             f1(p, "far", linear_far);
             i1(p, "side", cam.side as i32);
-            // materials: the studio lights the whole scene; glass is drawn after the solids (multiply, then add:
-            // both orders-independent, so nothing has to be sorted)
+            // materials: the studio lights the whole scene; glass is drawn after the solids, farthest object first
             let studio = self.draws.iter().any(|d| d.material.is_some());
             i1(p, "studio", studio as i32);
             i1(p, "side_cam", cam.side as i32);
@@ -282,18 +285,29 @@ impl Renderer {
                 (gl.BindVertexArray)(d.vao);
                 (gl.DrawArrays)(TRIANGLES, 0, d.count);
             };
-            i1(p, "pass", 0);
+            bind(p, 6, "Bg", t.behind);
+            i1(p, "glass", 0);
             for (i, d) in self.draws.iter().enumerate().filter(|(i, d)| !is_glass(*i, d)) { draw(i, d); }
-            if self.draws.iter().enumerate().any(|(i, d)| is_glass(i, d)) {
-                (gl.DepthMask)(0);
-                (gl.Enable)(0x0BE2);
-                for (pass, from, to) in [(1, 0x0306, 0), (2, 1, 1)] {
-                    i1(p, "pass", pass);
-                    (gl.BlendFunc)(from, to);
-                    for (i, d) in self.draws.iter().enumerate().filter(|(i, d)| is_glass(*i, d)) { draw(i, d); }
+            let far_first = {
+                let depth = |d: &Draw| dot(sub(mul(add(d.corners[0], d.corners[7]), 0.5), cam.eye), cam.fw);
+                let mut v: Vec<(usize, &Draw)> = self.draws.iter().enumerate().filter(|(i, d)| is_glass(*i, d)).collect();
+                v.sort_by(|a, b| depth(b.1).total_cmp(&depth(a.1)));
+                v
+            };
+            // the contact shadow looks at the solids only, so their depth is kept before glass writes its own
+            let solid_depth = if far_first.is_empty() { t.depth } else { t.solid };
+            if !far_first.is_empty() {
+                let keep = |unit: u32, tex: u32| {
+                    (gl.ActiveTexture)(0x84C0 + unit);
+                    (gl.BindTexture)(TEXTURE_2D, tex);
+                    (gl.CopyTexSubImage2D)(TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+                };
+                keep(7, t.solid);
+                i1(p, "glass", 1);
+                for (i, d) in far_first {
+                    keep(6, t.behind);
+                    draw(i, d);
                 }
-                (gl.Disable)(0x0BE2);
-                (gl.DepthMask)(1);
             }
             (gl.Disable)(0x0B71);
             (gl.BindVertexArray)(self.empty);
@@ -301,7 +315,7 @@ impl Renderer {
             (gl.Viewport)(0, 0, t.lw, t.lh);
             (gl.BindFramebuffer)(FRAMEBUFFER, t.low[0].fbo);
             (gl.UseProgram)(self.down.0);
-            depth_uniforms(&self.down);
+            depth_uniforms(&self.down, solid_depth);
             i1(&self.down, "k", t.k);
             (gl.DrawArrays)(TRIANGLES, 0, 3);
             (gl.UseProgram)(self.blur.0);
@@ -320,7 +334,7 @@ impl Renderer {
             (gl.Viewport)(vx, vy, vw, vh);
             let p = &self.post;
             (gl.UseProgram)(p.0);
-            depth_uniforms(p);
+            depth_uniforms(p, solid_depth);
             bind(p, 1, "C", t.color);
             for (i, name) in ["B0", "B1", "B2"].iter().enumerate() { bind(p, 2 + i as u32, name, t.low[2 + i].tex); }
             f1(p, "size", self.size);
@@ -363,7 +377,7 @@ impl Renderer {
         unsafe {
             if let Some(t) = self.targets.take() {
                 (gl.DeleteFramebuffers)(1, &t.fbo);
-                for tex in [t.color, t.depth] { (gl.DeleteTextures)(1, &tex); }
+                for tex in [t.color, t.depth, t.behind, t.solid] { (gl.DeleteTextures)(1, &tex); }
                 for i in t.low {
                     (gl.DeleteFramebuffers)(1, &i.fbo);
                     (gl.DeleteTextures)(1, &i.tex);
@@ -373,9 +387,12 @@ impl Renderer {
             let depth = texture(gl, w, h, 0x81A6, 0x1902, 0x1405, NEAREST);
             (gl.BindFramebuffer)(FRAMEBUFFER, color.fbo);
             (gl.FramebufferTexture2D)(FRAMEBUFFER, DEPTH_ATT, TEXTURE_2D, depth, 0);
+            let behind = texture(gl, w, h, 0x8058, 0x1908, 0x1401, NEAREST);
+            let solid = texture(gl, w, h, 0x81A6, 0x1902, 0x1405, NEAREST);
+            (gl.BindFramebuffer)(FRAMEBUFFER, color.fbo);
             let (lw, lh) = ((w + k - 1) / k, (h + k - 1) / k);
             let low = std::array::from_fn(|_| image(gl, lw, lh, 0x822E, 0x1903, FLOAT, LINEAR_F));
-            self.targets = Some(Targets { w, h, k, color: color.tex, depth, fbo: color.fbo, low, lw, lh });
+            self.targets = Some(Targets { w, h, k, color: color.tex, depth, behind, solid, fbo: color.fbo, low, lw, lh });
         }
     }
 }
