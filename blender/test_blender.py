@@ -368,6 +368,24 @@ check(eevee.render.engine == 'BLENDER_EEVEE', 'eevee option')
 flat = opened(os.path.join(root, 'samples', 'lit_night.uhud'), look='EXACT')
 check(not any(o.type == 'LIGHT' for o in flat.objects), 'exact look ignores lighting')
 
+# 6. a near-black matte surface with reflect 0 shows its colour, not grey
+def dark(d):
+    for o in d['objects']:
+        o.pop('paint', None)
+        o['color'] = [3/255, 2/255, 4/255]
+        o['material'] = dict(metallic=0, roughness=0.6, transmission=0, ior=1.45, emission=0, coat=0, reflect=0)
+with zipfile.ZipFile(os.path.join(root, 'samples', 'materials.uhud')) as a, zipfile.ZipFile(os.path.join(out, 'dark.uhud'), 'w') as b:
+    for item in a.namelist():
+        data = a.read(item)
+        if item == 'scene.json':
+            doc = json.loads(data); dark(doc); data = json.dumps(doc).encode()
+        b.writestr(item, data)
+rows = render(opened(os.path.join(out, 'dark.uhud')), 'dark', 320, 240, samples=32)
+drawn = [v for row in rows for v in row if v < 200]          # everything but the white background
+drawn.sort()
+print('dark matte, reflect 0: median %d, 95%% under %d of 255' % (drawn[len(drawn)//2], drawn[int(len(drawn)*0.95)]))
+check(drawn[len(drawn)//2] <= 9, 'dark surfaces are lifted')
+
 bpy.ops.preferences.addon_disable(module='uhud_blender')
 print('FAILURES:', failures)
 sys.exit(1 if failures else 0)

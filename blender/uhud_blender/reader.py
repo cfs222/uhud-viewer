@@ -76,12 +76,14 @@ SURFACE = (('metallic', 0, 1), ('roughness', 0, 1), ('transmission', 0, 1), ('io
 
 def surface(m):
     """-> (metallic, roughness, transmission, ior, emission, coat, glow colour or None)"""
-    need(isinstance(m, dict) and set(m) - {'emission_color'} == {k for k, _, _ in SURFACE}, "bad material")
+    need(isinstance(m, dict) and set(m) - {'emission_color', 'reflect'} == {k for k, _, _ in SURFACE}, "bad material")
+    reflect = m.get('reflect', 1)
+    need(number(reflect) and 0 <= reflect <= 1, "bad material reflect")
     values = []
     for key, lo, hi in SURFACE:
         need(number(m[key]) and lo <= m[key] <= hi, "bad material " + key)
         values.append(float(m[key]))
-    return tuple(values) + (colour(m['emission_color']) if 'emission_color' in m else None,)
+    return tuple(values) + (colour(m['emission_color']) if 'emission_color' in m else None, float(reflect))
 
 
 def mesh(data):

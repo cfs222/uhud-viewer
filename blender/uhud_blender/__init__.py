@@ -2,7 +2,7 @@
 bl_info = {
     "name": "UHUD scene import",
     "author": "UHUD",
-    "version": (0, 5, 0),
+    "version": (0, 5, 1),
     "blender": (3, 6, 0),
     "location": "File > Import > UHUD scene",
     "description": "Opens a scene file as a new scene, seen from the file's camera",
@@ -304,7 +304,7 @@ def paint_nodes(n, painted, position):
 # ---------- the studio that materials reflect (studio/env.py)
 ZENITH, HORIZON, FLOOR = 0.80, 0.42, 0.10
 BOXES = (((-0.60, -0.65, 0.47), 2.6, 0.060), ((0.78, -0.25, 0.57), 1.3, 0.100), ((0.05, 0.82, 0.57), 0.9, 0.035))
-MATTE = (0.0, 0.6, 0.0, 1.45, 0.0, 0.0, None)
+MATTE = (0.0, 0.6, 0.0, 1.45, 0.0, 0.0, None, 1.0)
 
 
 def studio_group():
@@ -355,9 +355,9 @@ def studio_world(world, background):
 
 
 def set_surface(n, shader, made_of):
-    metallic, roughness, transmission, ior, emission, coat, glow = made_of
+    metallic, roughness, transmission, ior, emission, coat, glow, reflect = made_of
     for name, value in (('Metallic', metallic), ('Roughness', roughness), ('Transmission', transmission), ('IOR', ior),
-                        ('Specular', ((ior - 1)/(ior + 1))**2/0.08), ('Clearcoat', coat), ('Clearcoat Roughness', 0.03),
+                        ('Specular', reflect*((ior - 1)/(ior + 1))**2/0.08), ('Clearcoat', coat), ('Clearcoat Roughness', 0.03),
                         ('Emission Strength', emission)):
         shader.inputs[name].default_value = value
     if emission:
@@ -504,7 +504,7 @@ def import_scene(context, path, look, engine='CYCLES'):
         made_of = o['material'] if studio else None
         if lit and o['name'] in lit['shine']:                # this lighting makes the part glow
             s = lit['shine'][o['name']]
-            made_of = (made_of or MATTE)[:4] + (s[3], (made_of or MATTE)[5], tuple(s[:3]))
+            made_of = (made_of or MATTE)[:4] + (s[3], (made_of or MATTE)[5], tuple(s[:3]), (made_of or MATTE)[7])
         look_key = (color, painted, tuple(o['position']) if painted else None, made_of)
         if look_key not in materials:
             name = ('uhud %s' % o['name']) if painted else 'uhud #%02x%02x%02x' % tuple(round(c*255) for c in color)

@@ -31,7 +31,7 @@ vec3 fill(int k){
  for(int i=1;i<count[k];i++){float a=at[k*8+i-1], b=at[k*8+i]; c=mix(c,col[k*8+i], b>a? clamp((t-a)/(b-a),0.,1.) : step(a,t));}
  return c;}
 // ---- materials: the same studio and the same formulas as studio/env.py
-uniform int studio, glass, side_cam; uniform sampler2D Bg; uniform vec4 mA; uniform vec2 mB; uniform int own_glow; uniform vec3 glow_color, eye, F;
+uniform int studio, glass, side_cam; uniform sampler2D Bg; uniform vec4 mA; uniform vec3 mB; uniform int own_glow; uniform vec3 glow_color, eye, F;
 const float SH[9]=float[9](1.92046,-0.20372,0.9007,0.01051,0.05655,-0.06831,0.00694,0.01159,0.02144);
 vec3 to_linear(vec3 c){return mix(pow((c+0.055)/1.055,vec3(2.4)), c/12.92, vec3(lessThanEqual(c,vec3(0.04045))));}
 vec3 to_display(vec3 c){c=clamp(c,0.,1.); return mix(1.055*pow(max(c,1e-12),vec3(1./2.4))-0.055, c*12.92, vec3(lessThanEqual(c,vec3(0.0031308))));}
@@ -60,14 +60,15 @@ void file_light(vec3 albedo, vec3 body, vec3 f0, vec3 Fr, float a, float nv, vec
    if(kind==2){ float half_=cone[i].x; s*=smoothstep(0.,1.,clamp((along-half_)/max((1.-half_)*cone[i].y,1e-4),0.,1.)); } }
   float nl=clamp(dot(N_,L),0.,1.); vec3 H=normalize(V+L); float nh=clamp(dot(N_,H),0.,1.), vh=clamp(dot(V,H),0.,1.);
   float den=nh*nh*(a*a-1.)+1.; float D=a*a/(3.14159265*den*den); float k=a/2.; float G=(nl/(nl*(1.-k)+k))*(nv/(nv*(1.-k)+k));
-  vec3 spec=D*G*(f0+(1.-f0)*pow(1.-vh,5.))/max(4.*nl*nv,1e-6);
+  vec3 spec=(mB.z*(1.-mA.x)+mA.x)*D*G*(f0+(1.-f0)*pow(1.-vh,5.))/max(4.*nl*nv,1e-6);
   lit+=(body+min(spec*3.14159265,vec3(60.)))*nl*s*lcol[i].rgb;}}
 // mA = metallic, roughness, transmission, ior; mB = emission, coat
 void surface(vec3 base, vec3 N_, vec3 V, out vec3 lit, out vec3 behind){
  vec3 albedo=to_linear(base); float metal=mA.x, rough=mA.y, trans=mA.z, ior=mA.w;
  float nv=clamp(dot(N_,V),1e-4,1.); vec3 R=normalize(2.*nv*N_-V);
  vec3 f0=vec3(pow((ior-1.)/(ior+1.),2.)*(1.-metal))+albedo*metal;
- vec3 Fr=f0+(max(vec3(1.-rough),f0)-f0)*pow(1.-nv,5.);
+ float keep=mB.z*(1.-metal)+metal;
+ vec3 Fr=(f0+(max(vec3(1.-rough),f0)-f0)*pow(1.-nv,5.))*keep;
  float clear=trans*(1.-metal)*(1.-0.75*rough);
  vec3 body=albedo*(1.-metal)*(1.-clear)*(1.-Fr);
  float a=max(rough*rough,0.02);
@@ -77,7 +78,7 @@ void surface(vec3 base, vec3 N_, vec3 V, out vec3 lit, out vec3 behind){
   vec3 L=i==0? L1:L2; float strength=i==0? s1:s2;
   float nl=clamp(dot(N_,L),0.,1.); vec3 H=normalize(V+L); float nh=clamp(dot(N_,H),0.,1.), vh=clamp(dot(V,H),0.,1.);
   float den=nh*nh*(a*a-1.)+1.; float D=a*a/(3.14159265*den*den); float k=a/2.; float G=(nl/(nl*(1.-k)+k))*(nv/(nv*(1.-k)+k));
-  vec3 spec=D*G*(f0+(1.-f0)*pow(1.-vh,5.))/max(4.*nl*nv,1e-6);
+  vec3 spec=(mB.z*(1.-mA.x)+mA.x)*D*G*(f0+(1.-f0)*pow(1.-vh,5.))/max(4.*nl*nv,1e-6);
   lit+=(body+min(spec*3.14159265,vec3(8.)))*nl*strength;}}
  float coat=mB.y*(0.04+0.96*pow(1.-nv,5.));
  lit=lit*(1.-coat)+(lit_on==1? coat*sky : vec3(coat*radiance(R,0.0009)));
@@ -298,7 +299,7 @@ impl Renderer {
             }
             i1(p, "studio", studio as i32);
             i1(p, "side_cam", cam.side as i32);
-            let matte = Material { metallic: 0.0, roughness: 0.6, transmission: 0.0, ior: 1.45, emission: 0.0, coat: 0.0, emission_color: None };
+            let matte = Material { metallic: 0.0, roughness: 0.6, transmission: 0.0, ior: 1.45, emission: 0.0, coat: 0.0, emission_color: None, reflect: 1.0 };
             let is_glass = |i: usize, d: &Draw| self.marked.get(i) != Some(&true)
                 && d.material.is_some_and(|m| m.transmission > 0.0 && m.metallic < 1.0);
             let draw = |i: usize, d: &Draw| {
@@ -324,7 +325,7 @@ impl Renderer {
                 i1(p, "studio", (studio && !marked) as i32);
                 let m = d.material.unwrap_or(matte);
                 (gl.Uniform4f)(loc(gl, p, "mA"), m.metallic, m.roughness, m.transmission, m.ior);
-                (gl.Uniform2f)(loc(gl, p, "mB"), m.emission, m.coat);
+                (gl.Uniform3f)(loc(gl, p, "mB"), m.emission, m.coat, m.reflect);
                 i1(p, "own_glow", m.emission_color.is_some() as i32);
                 let g = m.emission_color.unwrap_or_default();
                 (gl.Uniform3f)(loc(gl, p, "glow_color"), g[0], g[1], g[2]);

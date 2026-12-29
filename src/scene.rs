@@ -12,7 +12,7 @@ pub const MAX_STOPS: usize = 8;
 /// Surface numbers (studio/material.py); colours come from `color` / `paint`.
 #[derive(Clone, Copy)]
 pub struct Material { pub metallic: f32, pub roughness: f32, pub transmission: f32, pub ior: f32, pub emission: f32, pub coat: f32,
-                      pub emission_color: Option<[f32; 3]> }
+                      pub emission_color: Option<[f32; 3]>, pub reflect: f32 }
 pub struct Object { pub material: Option<Material>, pub paint: Option<Box<Paint>>, pub group: Option<String>, pub name: String, pub mesh: usize, pub position: V3, pub color: [f32; 3], pub smooth_angle: f64 }
 pub struct Light { pub ambient: f32, pub to_light: [V3; 2], pub strength: [f32; 2], pub background: [f32; 3] }
 /// One lamp of the optional "lighting" block; kind 0 sun, 1 point, 2 spot, 3 area. Positions are scene millimetres.
@@ -122,7 +122,7 @@ fn lighting(l: &Value, objects: &mut [Object]) -> Option<Lighting> {
     for o in objects.iter_mut() {
         let Some(s) = shine.get(&o.name) else { continue };
         let s = s.nums::<4>().filter(|s| s[..3].iter().all(|x| (0.0..=1.0).contains(x)) && (0.0..=100.0).contains(&s[3]))?;
-        let mut m = o.material.unwrap_or(Material { metallic: 0.0, roughness: 0.6, transmission: 0.0, ior: 1.45, emission: 0.0, coat: 0.0, emission_color: None });
+        let mut m = o.material.unwrap_or(Material { metallic: 0.0, roughness: 0.6, transmission: 0.0, ior: 1.45, emission: 0.0, coat: 0.0, emission_color: None, reflect: 1.0 });
         m.emission = s[3] as f32;
         m.emission_color = Some([s[0] as f32, s[1] as f32, s[2] as f32]);
         o.material = Some(m);
@@ -192,9 +192,10 @@ fn paint(p: &Value) -> Option<Paint> {
 fn surface(m: &Value) -> Option<Material> {
     let n = |key: &str, lo: f64, hi: f64| m.get(key).and_then(Value::num).filter(|x| (lo..=hi).contains(x)).map(|x| x as f32);
     let emission_color = match m.get("emission_color") { None => None, Some(c) => Some(colour(c)?) };
+    let reflect = match m.get("reflect") { None => 1.0, Some(_) => n("reflect", 0.0, 1.0)? };
     let out = Material { metallic: n("metallic", 0.0, 1.0)?, roughness: n("roughness", 0.0, 1.0)?, transmission: n("transmission", 0.0, 1.0)?,
-                         ior: n("ior", 1.0, 2.5)?, emission: n("emission", 0.0, 10.0)?, coat: n("coat", 0.0, 1.0)?, emission_color };
-    let fields = 6 + emission_color.is_some() as usize;
+                         ior: n("ior", 1.0, 2.5)?, emission: n("emission", 0.0, 10.0)?, coat: n("coat", 0.0, 1.0)?, emission_color, reflect };
+    let fields = 6 + emission_color.is_some() as usize + m.get("reflect").is_some() as usize;
     matches!(m, Value::Obj(o) if o.len() == fields).then_some(out)
 }
 
