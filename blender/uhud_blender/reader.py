@@ -149,6 +149,45 @@ def camera(c):
                 cx=float(cx), cy=float(cy), near=float(near))
 
 
+KINDS = ('sun', 'point', 'spot', 'area')
+
+
+def lighting(l, names):
+    """the optional "lighting" block: resolved lamps in millimetres; None when the file has none"""
+    if l is None:
+        return None
+    def within(x, lo, hi):
+        need(number(x) and lo <= x <= hi, "bad lighting number")
+    need(set(l) == {'sky', 'background', 'tone', 'exposure', 'haze', 'glow', 'shine', 'lights'}, "bad lighting")
+    need(set(l['sky']) == {'color', 'strength', 'studio'} and isinstance(l['sky']['studio'], bool), "bad sky")
+    colour(l['sky']['color']), colour(l['background']), within(l['sky']['strength'], 0, 20)
+    need(l['tone'] in ('filmic', 'standard'), "bad tone")
+    within(l['exposure'], -10, 10), within(l['haze'], 0, 1), within(l['glow'], 0, 1)
+    for name, s in l['shine'].items():
+        need(name in names and len(s) == 4, "bad shine")
+        colour(s[:3]), within(s[3], 0, 100)
+    need(isinstance(l['lights'], list) and len(l['lights']) <= 32, "too many lights")
+    for d in l['lights']:
+        keys = {'name', 'type', 'strength', 'color', 'shadow', 'ignore'}
+        keys |= {'to_light', 'softness'} if d['type'] == 'sun' else {'position', 'direction', 'reach', 'size'}
+        keys |= {'area': {'u', 'v'}, 'spot': {'angle', 'soft'}}.get(d['type'], set())
+        need(d['type'] in KINDS and set(d) == keys and isinstance(d['name'], str) and isinstance(d['shadow'], bool), "bad light")
+        colour(d['color']), within(d['strength'], 0, 100)
+        need(all(n in names for n in d['ignore']), "bad light ignore")
+        if d['type'] == 'sun':
+            need(any(numbers(d['to_light'], 3)), "bad sun"), within(d['softness'], 0, 45)
+            continue
+        numbers(d['position'], 3), within(d['reach'], 1e-6, 1e9)
+        need(any(numbers(d['direction'], 3)), "bad direction")
+        if d['type'] == 'area':
+            need(min(numbers(d['size'], 2)) > 0, "bad area size"), numbers(d['u'], 3), numbers(d['v'], 3)
+        else:
+            within(d['size'], 0, 1e9)
+        if d['type'] == 'spot':
+            within(d['angle'], 1, 175), within(d['soft'], 0, 1)
+    return l
+
+
 def read(path):
     """-> dict(objects, meshes, camera, light, lo, hi, recipe); raises BadFile"""
     try:
@@ -200,6 +239,7 @@ def read(path):
                 need(number(d['strength']), "bad light strength")
                 directional.append((tuple(x/n for x in v), float(d['strength'])))
             light = dict(ambient=float(l['ambient']), directional=directional, background=tuple(numbers(l['background'], 3)))
+            lit = lighting(scene.get('lighting'), names)
             recipe = None
             if man.get('recipe'):
                 recipe = z.read('recipe/parts.cfs.json').decode('utf-8')
@@ -209,4 +249,4 @@ def read(path):
     except (OSError, EOFError, zipfile.BadZipFile, zlib.error, KeyError, ValueError, TypeError, AttributeError,
             IndexError, struct.error, NotImplementedError, RuntimeError, RecursionError, OverflowError) as e:
         raise BadFile("damaged file (%s)" % type(e).__name__) from e
-    return dict(objects=objects, meshes=meshes, camera=cameras[0], light=light, lo=lo, hi=hi, recipe=recipe)
+    return dict(objects=objects, meshes=meshes, camera=cameras[0], light=light, lighting=lit, lo=lo, hi=hi, recipe=recipe)

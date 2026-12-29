@@ -321,6 +321,53 @@ except RuntimeError as e:
     print('refused as expected:', str(e).strip())
 check(result == {'CANCELLED'} and count == (len(bpy.data.scenes), len(bpy.data.objects)), 'damaged file left something')
 
+# 5. files with lighting: Cycles, compared with the tool's preview (a guide, not the final picture)
+for name in ('lit_cine', 'lit_night', 'lit_room'):
+    path = os.path.join(root, 'samples', name + '.uhud')
+    data = reader.read(path)['lighting']
+    s = opened(path)
+    lamps = [o for o in s.objects if o.type == 'LIGHT']
+    check(len(lamps) == len(data['lights']), name + ': lamp count')
+    check(s.render.engine == 'CYCLES' and s.view_settings.view_transform == 'Filmic', name + ': engine / tone')
+    check(abs(s.view_settings.exposure - data['exposure']) < 1e-6, name + ': exposure')
+    raw = gzip.decompress(open(os.path.join(root, 'tests', name + '.ppm.gz'), 'rb').read())
+    width, height = (int(v) for v in raw.split()[1:3])
+    reference = raw[raw.index(b'255\n') + 4:]
+    s.render.engine, s.cycles.samples, s.cycles.use_denoising = 'CYCLES', 128, True
+    s.render.resolution_x, s.render.resolution_y = width, height
+    s.render.image_settings.file_format, s.render.image_settings.color_mode = 'PNG', 'RGB'
+    s.render.filepath = os.path.join(out, name + '.png')
+    bpy.ops.render.render(write_still=True, scene=s.name)
+    image = bpy.data.images.load(s.render.filepath)
+    image.colorspace_settings.name = 'Non-Color'
+    flat = list(image.pixels)
+    mine = [round(flat[4*((height - 1 - y)*width + x) + k]*255) for y in range(height) for x in range(width) for k in range(3)]
+    mean = sum(abs(a - b) for a, b in zip(mine, reference))/len(mine)
+    print('lit %-9s brightness blender %.0f, preview %.0f, mean difference %.1f of 255' % (
+        name, sum(mine)/len(mine), sum(reference)/len(reference), mean))
+    check(len(mine) == len(reference) and mean < 40, name + ': far from the preview')
+    check(abs(sum(mine) - sum(reference))/len(mine) < 30, name + ': much brighter or darker than the preview')
+
+# haze, glow and EEVEE must at least build and render
+def mood(d):
+    d['lighting'].update(haze=0.4, glow=0.6)
+with zipfile.ZipFile(os.path.join(root, 'samples', 'lit_night.uhud')) as a, zipfile.ZipFile(os.path.join(out, 'mood.uhud'), 'w') as b:
+    for item in a.namelist():
+        data = a.read(item)
+        if item == 'scene.json':
+            doc = json.loads(data); mood(doc); data = json.dumps(doc).encode()
+        b.writestr(item, data)
+s = opened(os.path.join(out, 'mood.uhud'))
+check('haze' in [o.name.split('.')[0] for o in s.objects] and s.use_nodes, 'haze / glow')
+s.cycles.samples = 64
+s.render.resolution_x, s.render.resolution_y = 480, 320
+s.render.filepath = os.path.join(out, 'mood.png')
+bpy.ops.render.render(write_still=True, scene=s.name)
+eevee = opened(os.path.join(root, 'samples', 'lit_night.uhud'), engine='EEVEE')
+check(eevee.render.engine == 'BLENDER_EEVEE', 'eevee option')
+flat = opened(os.path.join(root, 'samples', 'lit_night.uhud'), look='EXACT')
+check(not any(o.type == 'LIGHT' for o in flat.objects), 'exact look ignores lighting')
+
 bpy.ops.preferences.addon_disable(module='uhud_blender')
 print('FAILURES:', failures)
 sys.exit(1 if failures else 0)

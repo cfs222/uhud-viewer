@@ -2,7 +2,7 @@
 bl_info = {
     "name": "UHUD scene import",
     "author": "UHUD",
-    "version": (0, 4, 0),
+    "version": (0, 5, 0),
     "blender": (3, 6, 0),
     "location": "File > Import > UHUD scene",
     "description": "Opens a scene file as a new scene, seen from the file's camera",
@@ -20,7 +20,8 @@ from bpy.props import EnumProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix, Vector
 
-from . import reader
+from . import lights, reader
+importlib.reload(lights)
 importlib.reload(reader)   # after an update in a running Blender the old reader stays cached
 
 with open(os.path.join(os.path.dirname(__file__), 'format.json'), encoding='utf-8') as _f:
@@ -369,7 +370,18 @@ def set_surface(n, shader, made_of):
             shader.inputs['Emission'].default_value = base.default_value
 
 
-def material(name, color, light, look, painted=None, position=None, made_of=None):
+def clear_shadow(n, column, surface):
+    """glass must not throw a black shadow: for shadow rays it is simply transparent"""
+    rays = n.add('ShaderNodeLightPath', column, 300)
+    empty = n.add('ShaderNodeBsdfTransparent', column, 120)
+    mix = n.add('ShaderNodeMixShader', column + 1, 140, label='light passes glass')
+    n.tree.links.new(rays.outputs['Is Shadow Ray'], mix.inputs['Fac'])
+    n.tree.links.new(surface, mix.inputs[1])
+    n.tree.links.new(empty.outputs[0], mix.inputs[2])
+    return mix.outputs[0]
+
+
+def material(name, color, light, look, painted=None, position=None, made_of=None, lit=False):
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
     mat.node_tree.nodes.clear()
@@ -387,7 +399,11 @@ def material(name, color, light, look, painted=None, position=None, made_of=None
         set_surface(n, shader, made_of or MATTE)
         if made_of and made_of[2] > 0:
             mat.use_screen_refraction = True          # EEVEE: see through glass
-        mat.node_tree.links.new(shader.outputs['BSDF'], output.inputs['Surface'])
+        surface = shader.outputs['BSDF']
+        if lit and made_of and made_of[2] > 0.5 and made_of[0] < 1:
+            surface = clear_shadow(n, column, surface)
+            mat.shadow_method = 'NONE'                # EEVEE: glass lets light through
+        mat.node_tree.links.new(surface, output.inputs['Surface'])
     mat.diffuse_color = swatch(color)
     return mat
 
@@ -456,18 +472,20 @@ def setup_scene(scene, light, look, studio=False):
         scene.eevee.use_ssr_refraction = True
 
 
-def import_scene(context, path, look):
+def import_scene(context, path, look, engine='CYCLES'):
     data = reader.read(path)                  # everything is checked before anything is created
     stem = os.path.splitext(os.path.basename(path))[0]
     scene = bpy.data.scenes.new(stem)
-    studio = look != 'EXACT' and any(o['material'] for o in data['objects'])
+    lit = data['lighting'] if look != 'EXACT' else None     # the exact look ignores lighting
+    studio = look != 'EXACT' and (lit is not None or any(o['material'] for o in data['objects']))
     if look == 'AUTO':
         look = 'EDITABLE' if studio else 'EXACT'
-    setup_scene(scene, data['light'], look, studio)
+    setup_scene(scene, data['light'], look, studio and lit is None)
     collection = bpy.data.collections.new(stem)
     scene.collection.children.link(collection)
 
     collections = {'': collection}
+    placed = {}
 
     def group_collection(path):
         """the nested collection of a group path, created once"""
@@ -484,10 +502,13 @@ def import_scene(context, path, look):
         color, painted = o['color'], o['paint']
         # a gradient is written in the object's own coordinates, so its material depends on where the object is
         made_of = o['material'] if studio else None
+        if lit and o['name'] in lit['shine']:                # this lighting makes the part glow
+            s = lit['shine'][o['name']]
+            made_of = (made_of or MATTE)[:4] + (s[3], (made_of or MATTE)[5], tuple(s[:3]))
         look_key = (color, painted, tuple(o['position']) if painted else None, made_of)
         if look_key not in materials:
             name = ('uhud %s' % o['name']) if painted else 'uhud #%02x%02x%02x' % tuple(round(c*255) for c in color)
-            materials[look_key] = material(name, color, data['light'], look, painted, o['position'], made_of)
+            materials[look_key] = material(name, color, data['light'], look, painted, o['position'], made_of, lit is not None)
         key = (o['mesh'], look_key, o['smooth_angle'])
         if key not in meshes:
             points, faces = data['meshes'][o['mesh']]
@@ -499,9 +520,14 @@ def import_scene(context, path, look):
         if o['group']:
             obj['uhud_group'] = o['group']
         group_collection(o['group'] or '').objects.link(obj)
+        placed[o['name']] = obj
 
     make_camera(scene, collection, data['camera'], data['lo'], data['hi'])
-    if look != 'EXACT':
+    if lit:
+        rig = bpy.data.collections.new(stem + ' lights')
+        scene.collection.children.link(rig)
+        lights.apply(scene, rig, lit, data['lo'], data['hi'], placed, engine, studio_group)
+    elif look != 'EXACT':
         for i, (direction, strength) in enumerate(data['light']['directional']):
             sun = bpy.data.lights.new('sun %d' % (i + 1), 'SUN')
             sun.energy = strength*math.pi
@@ -540,9 +566,13 @@ class IMPORT_SCENE_OT_uhud(bpy.types.Operator, ImportHelper):
         ('EXACT', 'Flat exact look', 'Colours and simple shading of the viewer, materials ignored'),
         ('EDITABLE', 'Editable materials', 'Principled materials and two sun lamps, for further work')])
 
+    engine: EnumProperty(name='Render engine', default='CYCLES', description='Used for files that carry lighting', items=[
+        ('CYCLES', 'Cycles (best)', 'True shadows, glass and bounced light'),
+        ('EEVEE', 'EEVEE (fast)', 'Quick, less exact')])
+
     def execute(self, context):
         try:
-            scene, count = import_scene(context, self.filepath, self.look)
+            scene, count = import_scene(context, self.filepath, self.look, self.engine)
         except reader.BadFile as why:
             self.report({'ERROR'}, 'Cannot open: %s' % why)
             return {'CANCELLED'}

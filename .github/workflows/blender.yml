@@ -37,6 +37,14 @@ jobs:
           path: |
             shots/*.png
             dist/*.zip
+      - name: Keep the rendered pictures where they can be looked at
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p ci && cp shots/lit_*.png shots/mood.png ci/ 2>/dev/null || exit 0
+          cd ci && git init -q && git checkout -q -b ci-shots && git add . 
+          git -c user.name=ci -c user.email=ci@localhost commit -qm "pictures of run $GITHUB_RUN_NUMBER"
+          git push -qf "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git" ci-shots
       - name: Publish release
         run: |
           $v = [regex]::Match((Get-Item dist\*.zip).Name, "\d+\.\d+\.\d+").Value

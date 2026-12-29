@@ -19,4 +19,7 @@ assert sum(1 for o in painted if o['paint']) == 14
 assert [reader.side_of(n) for n in ((0, 0, 1), (0, 0, -1), (0, -1, 0), (0, 1, 0), (-1, 0, 0), (1, 0, 0), (1, 0, 1), (1, -1, 0))] == [1, 2, 3, 4, 5, 6, 1, 3]
 made = reader.read(os.path.join(here, '..', 'samples', 'materials.uhud'))['objects']
 assert sum(1 for o in made if o['material']) == 23
+for name in ('lit_cine', 'lit_night'):
+    assert reader.read(os.path.join(here, '..', 'samples', name + '.uhud'))['lighting']['lights']
+assert data['lighting'] is None
 print("reader: sample ok | damaged refused %d, harmless %d" % (refused, accepted))
