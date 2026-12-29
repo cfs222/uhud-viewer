@@ -6,7 +6,7 @@ version = '.'.join(re.search(r'"version": \((\d+), (\d+), (\d+)\)', open(os.path
 os.makedirs(out, exist_ok=True)
 path = os.path.join(out, 'uhud-blender-%s.zip' % version)
 with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
-    for name in ('__init__.py', 'reader.py'):
+    for name in ('__init__.py', 'reader.py', 'lights.py'):
         z.write(os.path.join(src, name), 'uhud_blender/' + name)
     z.write(os.path.join(root, 'format.json'), 'uhud_blender/format.json')
 print(path)

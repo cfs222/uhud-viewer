@@ -15,7 +15,15 @@ pub struct Material { pub metallic: f32, pub roughness: f32, pub transmission: f
                       pub emission_color: Option<[f32; 3]> }
 pub struct Object { pub material: Option<Material>, pub paint: Option<Box<Paint>>, pub group: Option<String>, pub name: String, pub mesh: usize, pub position: V3, pub color: [f32; 3], pub smooth_angle: f64 }
 pub struct Light { pub ambient: f32, pub to_light: [V3; 2], pub strength: [f32; 2], pub background: [f32; 3] }
+/// One lamp of the optional "lighting" block; kind 0 sun, 1 point, 2 spot, 3 area. Positions are scene millimetres.
+#[derive(Clone, Copy)]
+pub struct Lamp { pub kind: f32, pub position: V3, pub direction: V3, pub color: [f32; 3], pub reach: f32, pub radius: f32, pub cone: f32, pub soft: f32 }
+/// The viewer's simple version of the lighting: lamps, sky, exposure and tone, without shadows.
+pub struct Lighting { pub sky: [f32; 3], pub background: [f32; 3], pub exposure: f32, pub filmic: bool, pub lamps: Vec<Lamp> }
+pub const MAX_LAMPS: usize = 32;
+
 pub struct Scene {
+    pub lighting: Option<Lighting>,
     pub objects: Vec<Object>,
     pub meshes: Vec<Mesh>,
     pub light: Light,
@@ -94,7 +102,56 @@ pub fn load(bytes: &[u8]) -> R<Scene> {
     let centre = mul(add(lo, hi), 0.5);
     let mut all = Vec::new();
     for c in cameras { all.push(Camera::from_json(c, centre).ok_or("إعدادات الكاميرا تالفة")?); }
-    Ok(Scene { objects, meshes, light, lo, hi, camera: all[0] })
+    let lighting = match doc.get("lighting") {
+        None => None,
+        Some(l) => Some(lighting(l, &mut objects).ok_or("إعدادات الإضاءة تالفة")?),
+    };
+    Ok(Scene { lighting, objects, meshes, light, lo, hi, camera: all[0] })
+}
+
+fn linear(c: f64) -> f32 { (if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }) as f32 }
+
+fn lighting(l: &Value, objects: &mut [Object]) -> Option<Lighting> {
+    let within = |v: &Value, k: &str, lo: f64, hi: f64| v.get(k).and_then(Value::num).filter(|x| *x >= lo && *x <= hi);
+    let rgb = |v: &Value, k: &str| v.get(k).and_then(Value::nums::<3>).filter(|c| c.iter().all(|x| (0.0..=1.0).contains(x)));
+    let sky = l.get("sky")?;
+    let power = within(sky, "strength", 0.0, 20.0)?;
+    let tone = l.get("tone").and_then(Value::str)?;
+    if tone != "filmic" && tone != "standard" { return None; }
+    let shine = l.get("shine")?;
+    for o in objects.iter_mut() {
+        let Some(s) = shine.get(&o.name) else { continue };
+        let s = s.nums::<4>().filter(|s| s[..3].iter().all(|x| (0.0..=1.0).contains(x)) && (0.0..=100.0).contains(&s[3]))?;
+        let mut m = o.material.unwrap_or(Material { metallic: 0.0, roughness: 0.6, transmission: 0.0, ior: 1.45, emission: 0.0, coat: 0.0, emission_color: None });
+        m.emission = s[3] as f32;
+        m.emission_color = Some([s[0] as f32, s[1] as f32, s[2] as f32]);
+        o.material = Some(m);
+    }
+    let list = l.get("lights").and_then(Value::arr)?;
+    if list.len() > MAX_LAMPS { return None; }
+    let mut lamps = Vec::new();
+    for d in list {
+        let strength = within(d, "strength", 0.0, 100.0)?;
+        let color = rgb(d, "color")?.map(|c| linear(c) * strength as f32);
+        let kind = match d.get("type").and_then(Value::str)? { "sun" => 0.0, "point" => 1.0, "spot" => 2.0, "area" => 3.0, _ => return None };
+        let mut lamp = Lamp { kind, position: [0.0; 3], direction: [0.0, 0.0, 1.0], color, reach: 1.0, radius: 0.0, cone: -1.0, soft: 0.0 };
+        if kind == 0.0 {
+            lamp.direction = unit(d.get("to_light").and_then(Value::nums::<3>)?);
+        } else {
+            lamp.position = d.get("position").and_then(Value::nums::<3>)?;
+            lamp.direction = unit(d.get("direction").and_then(Value::nums::<3>)?);
+            lamp.reach = within(d, "reach", 1e-6, 1e9)? as f32;
+            lamp.radius = if kind == 3.0 { let s = d.get("size").and_then(Value::nums::<2>)?; (s[0].max(s[1]) / 4.0) as f32 }
+                          else { within(d, "size", 0.0, 1e9)? as f32 };
+        }
+        if kind == 2.0 {
+            lamp.cone = (within(d, "angle", 1.0, 175.0)?.to_radians() / 2.0).cos() as f32;
+            lamp.soft = within(d, "soft", 0.0, 1.0)? as f32;
+        }
+        lamps.push(lamp);
+    }
+    Some(Lighting { sky: rgb(sky, "color")?.map(|c| linear(c) * power as f32), background: rgb(l, "background")?.map(|x| x as f32),
+                    exposure: within(l, "exposure", -10.0, 10.0)? as f32, filmic: tone == "filmic", lamps })
 }
 
 fn colour(v: &Value) -> Option<[f32; 3]> {

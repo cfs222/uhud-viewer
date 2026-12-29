@@ -12,6 +12,12 @@ const FLOAT: u32 = 0x1406;
 const NEAREST: i32 = 0x2600;
 const LINEAR_F: i32 = 0x2601;
 
+/// Blender 3.6 "Filmic", measured (as studio/env.py): screen value for linear 2^-10..2^6 in quarter stops.
+const FILMIC: [f32; 65] = [0.0226, 0.0266, 0.0302, 0.0334, 0.0373, 0.0416, 0.0465, 0.0521, 0.0586, 0.066, 0.0745, 0.0838, 0.0939, 0.1054, 0.1184,
+    0.1319, 0.1467, 0.1625, 0.1806, 0.2004, 0.2219, 0.244, 0.2664, 0.289, 0.3126, 0.341, 0.3689, 0.3993, 0.4337, 0.4707, 0.5093,
+    0.5448, 0.579, 0.6133, 0.6466, 0.6781, 0.7057, 0.7274, 0.7501, 0.7726, 0.793, 0.8184, 0.8413, 0.8615, 0.8799, 0.8971, 0.9131,
+    0.9273, 0.9397, 0.9508, 0.9608, 0.9695, 0.977, 0.9834, 0.9888, 0.9932, 0.9968, 0.9996, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+
 const VS: &str = "#version 330 core
 layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in float side_no; uniform mat4 M; uniform vec3 eye,F;
 out vec3 N; out float d; out vec3 P; flat out int S;
@@ -35,6 +41,27 @@ float radiance(vec3 d, float blur){return studio_gradient(d.z*(1.-0.6*clamp(blur
  + box_light(d,vec3(-0.60,-0.65,0.47),2.6,0.060,blur) + box_light(d,vec3(0.78,-0.25,0.57),1.3,0.100,blur) + box_light(d,vec3(0.05,0.82,0.57),0.9,0.035,blur);}
 float diffuse_light(vec3 n){float x=n.x,y=n.y,z=n.z; return max(SH[0]*0.282095+SH[1]*0.488603*y+SH[2]*0.488603*z+SH[3]*0.488603*x+SH[4]*1.092548*x*y
  +SH[5]*1.092548*y*z+SH[6]*0.315392*(3.*z*z-1.)+SH[7]*1.092548*x*z+SH[8]*0.546274*(x*x-y*y), 0.);}
+// ---- a file's own lighting (simple: no shadows; Blender shows the real thing)
+uniform int lit_on, n_lamps, filmic; uniform vec4 lpos[32], ldir[32], lcol[32]; uniform vec3 sky; uniform vec2 cone[32]; uniform float expo, film[65];
+vec3 shown(vec3 c){ if(lit_on==0) return to_display(c); c*=expo; if(filmic==0) return to_display(c);
+ vec3 r; for(int k=0;k<3;k++){ float x=max(c[k],0.), t=(log2(max(x,1./1024.))+10.)*4.; int i=int(min(t,63.));
+  r[k]= x<1./1024.? x*1024.*film[0] : mix(film[i],film[i+1],clamp(t-float(i),0.,1.)); } return r;}
+vec3 unshown(vec3 c){ if(lit_on==0) return to_linear(c); if(filmic==0) return to_linear(c)/expo;
+ vec3 r; for(int k=0;k<3;k++){ float y=clamp(c[k],0.,1.); float x=y/film[0]/1024.;
+  if(y>=film[0]) for(int i=0;i<64;i++) if(y<=film[i+1] || i==63){ x=exp2(-10.+.25*(float(i)+clamp((y-film[i])/max(film[i+1]-film[i],1e-6),0.,1.))); break; }
+  r[k]=x/expo; } return r;}
+void file_light(vec3 albedo, vec3 body, vec3 f0, vec3 Fr, float a, float nv, vec3 N_, vec3 V, out vec3 lit){
+ lit=(body+Fr)*sky*(0.75+0.25*N_.z);
+ for(int i=0;i<n_lamps;i++){
+  int kind=int(lpos[i].w); vec3 L=ldir[i].xyz; float s=1.;
+  if(kind>0){ vec3 rel=lpos[i].xyz-P; float r=max(length(rel),1e-6), reach=ldir[i].w, radius=lcol[i].w; L=rel/r;
+   float q=reach/max(r,max(radius,reach*0.02)); s=q*q; float along=-dot(L,ldir[i].xyz);
+   if(kind==3) s*=clamp(along,0.,1.);
+   if(kind==2){ float half_=cone[i].x; s*=smoothstep(0.,1.,clamp((along-half_)/max((1.-half_)*cone[i].y,1e-4),0.,1.)); } }
+  float nl=clamp(dot(N_,L),0.,1.); vec3 H=normalize(V+L); float nh=clamp(dot(N_,H),0.,1.), vh=clamp(dot(V,H),0.,1.);
+  float den=nh*nh*(a*a-1.)+1.; float D=a*a/(3.14159265*den*den); float k=a/2.; float G=(nl/(nl*(1.-k)+k))*(nv/(nv*(1.-k)+k));
+  vec3 spec=D*G*(f0+(1.-f0)*pow(1.-vh,5.))/max(4.*nl*nv,1e-6);
+  lit+=(body+min(spec*3.14159265,vec3(60.)))*nl*s*lcol[i].rgb;}}
 // mA = metallic, roughness, transmission, ior; mB = emission, coat
 void surface(vec3 base, vec3 N_, vec3 V, out vec3 lit, out vec3 behind){
  vec3 albedo=to_linear(base); float metal=mA.x, rough=mA.y, trans=mA.z, ior=mA.w;
@@ -43,16 +70,17 @@ void surface(vec3 base, vec3 N_, vec3 V, out vec3 lit, out vec3 behind){
  vec3 Fr=f0+(max(vec3(1.-rough),f0)-f0)*pow(1.-nv,5.);
  float clear=trans*(1.-metal)*(1.-0.75*rough);
  vec3 body=albedo*(1.-metal)*(1.-clear)*(1.-Fr);
- lit=body*diffuse_light(N_)+Fr*radiance(R,rough*rough);
  float a=max(rough*rough,0.02);
+ if(lit_on==1) file_light(albedo,body,f0,Fr,a,nv,N_,V,lit); else {
+ lit=body*diffuse_light(N_)+Fr*radiance(R,rough*rough);
  for(int i=0;i<2;i++){
   vec3 L=i==0? L1:L2; float strength=i==0? s1:s2;
   float nl=clamp(dot(N_,L),0.,1.); vec3 H=normalize(V+L); float nh=clamp(dot(N_,H),0.,1.), vh=clamp(dot(V,H),0.,1.);
   float den=nh*nh*(a*a-1.)+1.; float D=a*a/(3.14159265*den*den); float k=a/2.; float G=(nl/(nl*(1.-k)+k))*(nv/(nv*(1.-k)+k));
   vec3 spec=D*G*(f0+(1.-f0)*pow(1.-vh,5.))/max(4.*nl*nv,1e-6);
-  lit+=(body+min(spec*3.14159265,vec3(8.)))*nl*strength;}
+  lit+=(body+min(spec*3.14159265,vec3(8.)))*nl*strength;}}
  float coat=mB.y*(0.04+0.96*pow(1.-nv,5.));
- lit=lit*(1.-coat)+vec3(coat*radiance(R,0.0009));
+ lit=lit*(1.-coat)+(lit_on==1? coat*sky : vec3(coat*radiance(R,0.0009)));
  if(mB.x>0.) lit+=to_linear(own_glow==1? glow_color : base)*mB.x;
  behind=clear*(1.-Fr)*albedo*(1.-coat);}
 void main(){vec3 n=normalize(N); if(!gl_FrontFacing) n=-n;
@@ -65,9 +93,9 @@ void main(){vec3 n=normalize(N); if(!gl_FrontFacing) n=-n;
   if(glass==1){
    // what is behind was copied before this object: tint it and add the surface's own light, in linear light
    if(!gl_FrontFacing) discard;
-   lit+=to_linear(texelFetch(Bg,ivec2(gl_FragCoord.xy),0).rgb)*behind;
+   lit+=unshown(texelFetch(Bg,ivec2(gl_FragCoord.xy),0).rgb)*behind;
   }
-  o=vec4(to_display(lit),1.);
+  o=vec4(shown(lit),1.);
  }
  gl_FragDepth=side==1? clamp(.5+d/far,0.,1.) : clamp(log2(max(d,near)/near)/log2(far/near),0.,.999999);}";
 const QUAD: &str = "#version 330 core
@@ -232,7 +260,8 @@ impl Renderer {
             (gl.BindFramebuffer)(FRAMEBUFFER, t.fbo);
             (gl.Viewport)(0, 0, w, h);
             (gl.Disable)(0x0C11);
-            (gl.ClearColor)(l.background[0], l.background[1], l.background[2], 1.0);
+            let bg = s.lighting.as_ref().map_or(l.background, |x| x.background);
+            (gl.ClearColor)(bg[0], bg[1], bg[2], 1.0);
             (gl.Clear)(0x4100);
             (gl.Enable)(0x0B71);
             let p = &self.main;
@@ -249,7 +278,24 @@ impl Renderer {
             f1(p, "far", linear_far);
             i1(p, "side", cam.side as i32);
             // materials: the studio lights the whole scene; glass is drawn after the solids, farthest object first
-            let studio = self.draws.iter().any(|d| d.material.is_some());
+            let studio = s.lighting.is_some() || self.draws.iter().any(|d| d.material.is_some());
+            i1(p, "lit_on", s.lighting.is_some() as i32);
+            if let Some(x) = &s.lighting {
+                let centre = mul(add(s.lo, s.hi), 0.5);
+                i1(p, "n_lamps", x.lamps.len() as i32);
+                i1(p, "filmic", x.filmic as i32);
+                f1(p, "expo", 2f64.powf(x.exposure as f64));
+                (gl.Uniform3f)(loc(gl, p, "sky"), x.sky[0], x.sky[1], x.sky[2]);
+                for (i, v) in FILMIC.iter().enumerate() { f1(p, &format!("film[{i}]"), *v as f64); }
+                for (i, l) in x.lamps.iter().enumerate() {
+                    let at = sub(l.position, centre);
+                    let d = l.direction;
+                    (gl.Uniform4f)(loc(gl, p, &format!("lpos[{i}]")), at[0] as f32, at[1] as f32, at[2] as f32, l.kind);
+                    (gl.Uniform4f)(loc(gl, p, &format!("ldir[{i}]")), d[0] as f32, d[1] as f32, d[2] as f32, l.reach);
+                    (gl.Uniform4f)(loc(gl, p, &format!("lcol[{i}]")), l.color[0], l.color[1], l.color[2], l.radius);
+                    (gl.Uniform2f)(loc(gl, p, &format!("cone[{i}]")), l.cone, l.soft);
+                }
+            }
             i1(p, "studio", studio as i32);
             i1(p, "side_cam", cam.side as i32);
             let matte = Material { metallic: 0.0, roughness: 0.6, transmission: 0.0, ior: 1.45, emission: 0.0, coat: 0.0, emission_color: None };
